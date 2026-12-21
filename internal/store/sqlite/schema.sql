@@ -1,0 +1,137 @@
+CREATE TABLE IF NOT EXISTS events (
+  event_id        TEXT PRIMARY KEY,
+  seq             INTEGER NOT NULL,
+  workspace_id    TEXT NOT NULL,
+  thread_id       TEXT,
+  task_id         TEXT,
+  trace_id        TEXT NOT NULL,
+  causation_id    TEXT,
+  correlation_id  TEXT,
+  ts              TEXT NOT NULL,
+  hlc             TEXT NOT NULL,
+  actor_kind      TEXT NOT NULL,
+  actor_id        TEXT NOT NULL,
+  actor_adapter   TEXT,
+  trust_tier      TEXT NOT NULL,
+  tainted         INTEGER NOT NULL DEFAULT 0,
+  taint_sources   TEXT NOT NULL DEFAULT '[]',
+  idempotency_key TEXT NOT NULL,
+  schema_version  INTEGER NOT NULL DEFAULT 1,
+  type            TEXT NOT NULL,
+  payload         TEXT NOT NULL,
+  UNIQUE (workspace_id, seq),
+  UNIQUE (workspace_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events (workspace_id, task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_hlc ON events (workspace_id, hlc);
+
+CREATE TABLE IF NOT EXISTS tasks_view (
+  task_id          TEXT PRIMARY KEY,
+  workspace_id     TEXT NOT NULL,
+  title            TEXT NOT NULL,
+  state            TEXT NOT NULL,
+  assigned_agent   TEXT,
+  depends_on_json  TEXT NOT NULL DEFAULT '[]',
+  contract_json    TEXT NOT NULL,
+  hop_count        INTEGER NOT NULL DEFAULT 0,
+  turn_count       INTEGER NOT NULL DEFAULT 0,
+  cost_usd         REAL NOT NULL DEFAULT 0.0,
+  tainted          INTEGER NOT NULL DEFAULT 0,
+  taint_sources    TEXT NOT NULL DEFAULT '[]',
+  branch           TEXT,
+  updated_seq      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifacts_view (
+  artifact_id    TEXT PRIMARY KEY,
+  workspace_id   TEXT NOT NULL,
+  kind           TEXT NOT NULL,
+  title          TEXT NOT NULL,
+  latest_version INTEGER NOT NULL,
+  mime_type      TEXT NOT NULL,
+  tainted        INTEGER NOT NULL DEFAULT 0,
+  taint_sources  TEXT NOT NULL DEFAULT '[]',
+  updated_seq    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifact_versions (
+  artifact_id      TEXT NOT NULL,
+  version          INTEGER NOT NULL,
+  base_version     INTEGER,
+  patch_format     TEXT NOT NULL,
+  content_or_patch TEXT NOT NULL,
+  sha256           TEXT NOT NULL,
+  author_id        TEXT NOT NULL,
+  tainted          INTEGER NOT NULL DEFAULT 0,
+  taint_sources    TEXT NOT NULL DEFAULT '[]',
+  created_seq      INTEGER NOT NULL,
+  PRIMARY KEY (artifact_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS leases_view (
+  lease_id      TEXT PRIMARY KEY,
+  workspace_id  TEXT NOT NULL,
+  resource_uri  TEXT NOT NULL UNIQUE,
+  holder_id     TEXT NOT NULL,
+  task_id       TEXT NOT NULL,
+  fencing_token INTEGER NOT NULL,
+  expires_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lease_fences (
+  workspace_id  TEXT NOT NULL,
+  resource_uri  TEXT NOT NULL,
+  last_token    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (workspace_id, resource_uri)
+);
+
+CREATE TABLE IF NOT EXISTS agent_cursors (
+  workspace_id  TEXT NOT NULL,
+  agent_id      TEXT NOT NULL,
+  last_seen_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS gates_view (
+  gate_id         TEXT PRIMARY KEY,
+  workspace_id    TEXT NOT NULL,
+  task_id         TEXT NOT NULL,
+  reason          TEXT NOT NULL,
+  severity        TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  context_summary TEXT NOT NULL,
+  resolution_json TEXT,
+  created_seq     INTEGER NOT NULL,
+  resolved_seq    INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS decisions_view (
+  decision_id   TEXT PRIMARY KEY,
+  workspace_id  TEXT NOT NULL,
+  scope         TEXT NOT NULL,
+  statement     TEXT NOT NULL,
+  rationale     TEXT,
+  supersedes_id TEXT,
+  created_seq   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages_view (
+  message_id        TEXT PRIMARY KEY,
+  workspace_id      TEXT NOT NULL,
+  thread_id         TEXT NOT NULL,
+  task_id           TEXT,
+  author_id         TEXT NOT NULL,
+  body              TEXT NOT NULL,
+  mentions_json     TEXT NOT NULL DEFAULT '[]',
+  artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+  tainted           INTEGER NOT NULL DEFAULT 0,
+  created_seq       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS taint_lineage (
+  derived_event_id TEXT NOT NULL,
+  source_event_id  TEXT NOT NULL,
+  PRIMARY KEY (derived_event_id, source_event_id)
+);

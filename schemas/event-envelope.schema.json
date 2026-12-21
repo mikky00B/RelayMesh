@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relaymesh.dev/schemas/event-envelope.schema.json",
+  "title": "EventEnvelope",
+  "description": "Canonical immutable event envelope for RelayMesh (shared across Go core, relay-cloud, and polyglot adapter SDKs).",
+  "type": "object",
+  "required": [
+    "event_id",
+    "seq",
+    "workspace_id",
+    "trace_id",
+    "ts",
+    "hlc",
+    "actor",
+    "taint",
+    "idempotency_key",
+    "schema_version",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "event_id": { "type": "string", "description": "UUIDv7 time-ordered unique identifier" },
+    "seq": { "type": "integer", "minimum": 1, "description": "Monotonic sequence per workspace" },
+    "workspace_id": { "type": "string", "minLength": 1 },
+    "thread_id": { "type": "string" },
+    "task_id": { "type": "string" },
+    "trace_id": { "type": "string", "minLength": 1 },
+    "causation_id": { "type": "string" },
+    "correlation_id": { "type": "string" },
+    "ts": { "type": "string", "format": "date-time" },
+    "hlc": { "type": "string", "description": "Hybrid Logical Clock (<RFC3339Nano>#<counter>#<nodeID>)" },
+    "actor": {
+      "type": "object",
+      "required": ["kind", "id", "trust_tier"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["human", "agent", "system", "verifier"] },
+        "id": { "type": "string", "minLength": 1 },
+        "adapter": { "type": "string" },
+        "trust_tier": { "type": "string", "enum": ["T0_UNTRUSTED", "T1_SANDBOXED", "T2_PRIVILEGED"] }
+      }
+    },
+    "taint": {
+      "type": "object",
+      "required": ["tainted", "sources"],
+      "properties": {
+        "tainted": { "type": "boolean" },
+        "sources": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "idempotency_key": { "type": "string", "minLength": 1 },
+    "schema_version": { "type": "integer", "const": 1 },
+    "type": { "type": "string", "minLength": 1 },
+    "payload": { "type": "object" }
+  }
+}

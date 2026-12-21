@@ -1,0 +1,30 @@
+# Binaries & build output
+bin/
+dist/
+*.exe
+*.out
+*.test
+
+# Local SQLite databases & WAL files
+*.db
+*.db-wal
+*.db-shm
+.relaymesh/
+
+# Environment & secrets
+.env
+.env.*
+
+# Frontend
+ui/node_modules/
+ui/dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local development & planning (do not commit)
+ROADMAP.md
+.dev/

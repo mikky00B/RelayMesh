@@ -1,0 +1,407 @@
+package mcpserver
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/mikky00B/RelayMesh/internal/core"
+	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
+)
+
+// ServerName and ServerVersion identify relayd in MCP handshakes.
+const (
+	ServerName    = "relaymesh-relayd"
+	ServerVersion = "0.1.0"
+)
+
+// New creates a configured MCP server exposing the 10 core RelayMesh tools.
+func New(store *sqlite.Store) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{
+		Name:    ServerName,
+		Version: ServerVersion,
+	}, nil)
+
+	registerBriefTool(s, store)
+	registerTaskCreateTool(s, store)
+	registerTaskClaimTool(s, store)
+	registerArtifactReadTool(s, store)
+	registerArtifactPatchTool(s, store)
+	registerLeaseAcquireTool(s, store)
+	registerLeaseReleaseTool(s, store)
+	registerHandoffRequestTool(s, store)
+	registerGateEscalateTool(s, store)
+	registerThreadPostTool(s, store)
+
+	return s
+}
+
+func textResult(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
+	}
+}
+
+func trustTierOrDefault(raw string) core.TrustTier {
+	switch core.TrustTier(raw) {
+	case core.TrustT0Untrusted:
+		return core.TrustT0Untrusted
+	case core.TrustT2Privileged:
+		return core.TrustT2Privileged
+	default:
+		return core.TrustT1Sandboxed
+	}
+}
+
+// 1. workspace_brief
+type BriefInput struct {
+	WorkspaceID   string `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	AgentID       string `json:"agent_id" jsonschema:"Calling agent identifier (e.g. codex, zcode, antigravity)"`
+	TaskID        string `json:"task_id,omitempty" jsonschema:"Optional task ID to focus the brief"`
+	AdvanceCursor bool   `json:"advance_cursor,omitempty" jsonschema:"If true, advances agent cursor past returned events"`
+}
+
+type BriefOutput struct {
+	Brief         string `json:"brief"`
+	CursorFromSeq int64  `json:"cursor_from_seq"`
+	CursorToSeq   int64  `json:"cursor_to_seq"`
+}
+
+func registerBriefTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "workspace_brief",
+		Description: "Compile a compact, scoped context brief (task contract, pinned decisions, artifact versions, active leases, open gates, and unread event delta since your last cursor).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in BriefInput) (*mcp.CallToolResult, BriefOutput, error) {
+		brief, from, to, err := store.BuildBrief(ctx, in.WorkspaceID, in.AgentID, in.TaskID, in.AdvanceCursor)
+		if err != nil {
+			return nil, BriefOutput{}, err
+		}
+		return textResult(brief), BriefOutput{Brief: brief, CursorFromSeq: from, CursorToSeq: to}, nil
+	})
+}
+
+// 2. task_create
+type TaskCreateInput struct {
+	WorkspaceID        string             `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	TaskID             string             `json:"task_id,omitempty" jsonschema:"Optional explicit task ID"`
+	Title              string             `json:"title" jsonschema:"Short task title"`
+	Goal               string             `json:"goal" jsonschema:"Clear objective for the task"`
+	Constraints        []string           `json:"constraints,omitempty" jsonschema:"Hard constraints agents must follow"`
+	AcceptanceCriteria []string           `json:"acceptance_criteria,omitempty" jsonschema:"Verification criteria to mark done"`
+	DependsOn          []string           `json:"depends_on,omitempty" jsonschema:"Task IDs that must complete before this task"`
+	Inputs             []core.ArtifactRef `json:"inputs,omitempty" jsonschema:"Input artifact references"`
+	PreferredAgent     string             `json:"preferred_agent,omitempty" jsonschema:"Suggested agent ID to execute the task"`
+	Branch             string             `json:"branch,omitempty" jsonschema:"Optional git branch/worktree label"`
+	MaxHops            int                `json:"max_hops,omitempty" jsonschema:"Max agent-to-agent hops (default 6)"`
+	MaxTurns           int                `json:"max_turns,omitempty" jsonschema:"Max task turns (default 15)"`
+	AuthorID           string             `json:"author_id" jsonschema:"Creator agent or human ID"`
+	TrustTier          string             `json:"trust_tier,omitempty" jsonschema:"T0_UNTRUSTED | T1_SANDBOXED | T2_PRIVILEGED"`
+	IdempotencyKey     string             `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+type TaskCreateOutput struct {
+	TaskID  string `json:"task_id"`
+	EventID string `json:"event_id"`
+	Seq     int64  `json:"seq"`
+	Tainted bool   `json:"tainted"`
+}
+
+func registerTaskCreateTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "task_create",
+		Description: "Create a DAG task node with a structured Handoff Contract and automatic taint propagation from referenced input artifacts.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskCreateInput) (*mcp.CallToolResult, TaskCreateOutput, error) {
+		env, taskID, err := store.CreateTask(ctx, sqlite.CreateTaskParams{
+			WorkspaceID: in.WorkspaceID,
+			TaskID:      in.TaskID,
+			Title:       in.Title,
+			Contract: core.HandoffContract{
+				Goal:               in.Goal,
+				Inputs:             in.Inputs,
+				Constraints:        in.Constraints,
+				AcceptanceCriteria: in.AcceptanceCriteria,
+				DependsOn:          in.DependsOn,
+				PreferredAgent:     in.PreferredAgent,
+				Branch:             in.Branch,
+				Budget: core.Budget{
+					MaxHops:  in.MaxHops,
+					MaxTurns: in.MaxTurns,
+				},
+			},
+			Actor: core.Actor{
+				Kind:      core.ActorAgent,
+				ID:        in.AuthorID,
+				TrustTier: trustTierOrDefault(in.TrustTier),
+			},
+			IdempotencyKey: in.IdempotencyKey,
+		})
+		if err != nil {
+			return nil, TaskCreateOutput{}, err
+		}
+		out := TaskCreateOutput{TaskID: taskID, EventID: env.EventID, Seq: env.Seq, Tainted: env.Taint.Tainted}
+		return textResult(fmt.Sprintf("Created task %s (seq %d, tainted=%v)", taskID, env.Seq, env.Taint.Tainted)), out, nil
+	})
+}
+
+// 3. task_claim
+type TaskClaimInput struct {
+	WorkspaceID    string `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	TaskID         string `json:"task_id" jsonschema:"Task ID to claim"`
+	AgentID        string `json:"agent_id" jsonschema:"Claiming agent ID"`
+	TrustTier      string `json:"trust_tier,omitempty" jsonschema:"T0_UNTRUSTED | T1_SANDBOXED | T2_PRIVILEGED"`
+	TTLMs          int64  `json:"ttl_ms,omitempty" jsonschema:"Lease TTL in milliseconds (default 120000)"`
+	WorktreePath   string `json:"worktree_path,omitempty" jsonschema:"Isolated git worktree path if used"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+func registerTaskClaimTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "task_claim",
+		Description: "Atomically claim a queued task, acquire a task lease with a monotonic fencing token, and transition the task to running.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskClaimInput) (*mcp.CallToolResult, core.LeaseAcquiredPayload, error) {
+		lease, err := store.ClaimTask(ctx, in.WorkspaceID, in.TaskID, in.AgentID, trustTierOrDefault(in.TrustTier), in.TTLMs, in.WorktreePath, in.IdempotencyKey)
+		if err != nil {
+			return nil, core.LeaseAcquiredPayload{}, err
+		}
+		return textResult(fmt.Sprintf("Claimed task %s (lease %s, fence %d)", in.TaskID, lease.LeaseID, lease.FencingToken)), lease, nil
+	})
+}
+
+// 4. artifact_read
+type ArtifactReadInput struct {
+	WorkspaceID string `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	ArtifactID  string `json:"artifact_id" jsonschema:"Artifact ID to read"`
+	Version     int    `json:"version,omitempty" jsonschema:"Specific version number (0 or omitted for latest)"`
+}
+
+func registerArtifactReadTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "artifact_read",
+		Description: "Read a versioned Living Artifact (@vN or latest) along with SHA-256 hash and taint status.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ArtifactReadInput) (*mcp.CallToolResult, sqlite.ArtifactResult, error) {
+		res, err := store.ReadArtifact(ctx, in.WorkspaceID, in.ArtifactID, in.Version)
+		if err != nil {
+			return nil, sqlite.ArtifactResult{}, err
+		}
+		return textResult(res.Content), res, nil
+	})
+}
+
+// 5. artifact_patch
+type ArtifactPatchInput struct {
+	WorkspaceID    string `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	TaskID         string `json:"task_id,omitempty" jsonschema:"Associated task ID"`
+	ArtifactID     string `json:"artifact_id,omitempty" jsonschema:"Artifact ID (auto-generated on create if omitted)"`
+	Kind           string `json:"kind,omitempty" jsonschema:"spec | patch | doc | json | test_report"`
+	Title          string `json:"title,omitempty" jsonschema:"Human-readable artifact title"`
+	MimeType       string `json:"mime_type,omitempty" jsonschema:"MIME type (default text/markdown)"`
+	BaseVersion    int    `json:"base_version,omitempty" jsonschema:"Expected latest version for optimistic concurrency (0 on create)"`
+	PatchFormat    string `json:"patch_format,omitempty" jsonschema:"replace | unified_diff | json_patch"`
+	Content        string `json:"content" jsonschema:"Full content or patch payload"`
+	AuthorID       string `json:"author_id" jsonschema:"Author agent or human ID"`
+	TrustTier      string `json:"trust_tier,omitempty" jsonschema:"T0_UNTRUSTED | T1_SANDBOXED | T2_PRIVILEGED"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+func registerArtifactPatchTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "artifact_patch",
+		Description: "Create v1 or append vN+1 of a versioned Living Artifact with optimistic concurrency (base_version), SHA-256 integrity hash, and sticky taint propagation.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ArtifactPatchInput) (*mcp.CallToolResult, sqlite.ArtifactResult, error) {
+		res, err := store.PatchArtifact(ctx, sqlite.PatchArtifactParams{
+			WorkspaceID: in.WorkspaceID,
+			TaskID:      in.TaskID,
+			ArtifactID:  in.ArtifactID,
+			Kind:        in.Kind,
+			Title:       in.Title,
+			MimeType:    in.MimeType,
+			BaseVersion: in.BaseVersion,
+			PatchFormat: in.PatchFormat,
+			Content:     in.Content,
+			Actor: core.Actor{
+				Kind:      core.ActorAgent,
+				ID:        in.AuthorID,
+				TrustTier: trustTierOrDefault(in.TrustTier),
+			},
+			IdempotencyKey: in.IdempotencyKey,
+		})
+		if err != nil {
+			return nil, sqlite.ArtifactResult{}, err
+		}
+		return textResult(fmt.Sprintf("Saved %s@v%d (sha256=%s, tainted=%v)", res.ArtifactID, res.Version, res.SHA256[:12], res.Tainted)), res, nil
+	})
+}
+
+// 6. lease_acquire
+type LeaseAcquireInput struct {
+	WorkspaceID    string `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	ResourceURI    string `json:"resource_uri" jsonschema:"Resource URI (e.g. file://src/auth.go)"`
+	HolderID       string `json:"holder_id" jsonschema:"Agent ID acquiring the lease"`
+	TaskID         string `json:"task_id" jsonschema:"Associated task ID"`
+	TrustTier      string `json:"trust_tier,omitempty" jsonschema:"T0_UNTRUSTED | T1_SANDBOXED | T2_PRIVILEGED"`
+	TTLMs          int64  `json:"ttl_ms,omitempty" jsonschema:"TTL in milliseconds (default 120000)"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+func registerLeaseAcquireTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "lease_acquire",
+		Description: "Acquire a TTL-based advisory lease on a file path or resource URI, returning a monotonic fencing token.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LeaseAcquireInput) (*mcp.CallToolResult, core.LeaseAcquiredPayload, error) {
+		lease, err := store.AcquireLease(ctx, in.WorkspaceID, in.ResourceURI, in.HolderID, in.TaskID, trustTierOrDefault(in.TrustTier), in.TTLMs, in.IdempotencyKey)
+		if err != nil {
+			return nil, core.LeaseAcquiredPayload{}, err
+		}
+		return textResult(fmt.Sprintf("Acquired lease on %s (fence %d, expires %s)", lease.ResourceURI, lease.FencingToken, lease.ExpiresAt)), lease, nil
+	})
+}
+
+// 7. lease_release
+type LeaseReleaseInput struct {
+	WorkspaceID    string `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	ResourceURI    string `json:"resource_uri" jsonschema:"Resource URI to release"`
+	HolderID       string `json:"holder_id" jsonschema:"Agent ID owning the lease"`
+	Reason         string `json:"reason,omitempty" jsonschema:"done | abort | handoff"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+type LeaseReleaseOutput struct {
+	Released    bool   `json:"released"`
+	ResourceURI string `json:"resource_uri"`
+}
+
+func registerLeaseReleaseTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "lease_release",
+		Description: "Release an active advisory lease owned by the calling agent.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LeaseReleaseInput) (*mcp.CallToolResult, LeaseReleaseOutput, error) {
+		if err := store.ReleaseLease(ctx, in.WorkspaceID, in.ResourceURI, in.HolderID, in.Reason, in.IdempotencyKey); err != nil {
+			return nil, LeaseReleaseOutput{}, err
+		}
+		return textResult(fmt.Sprintf("Released lease on %s", in.ResourceURI)), LeaseReleaseOutput{Released: true, ResourceURI: in.ResourceURI}, nil
+	})
+}
+
+// 8. handoff_request
+type HandoffRequestInput struct {
+	WorkspaceID     string             `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	TaskID          string             `json:"task_id" jsonschema:"Task ID being handed off"`
+	FromAgent       string             `json:"from_agent" jsonschema:"Sending agent ID"`
+	ToAgent         string             `json:"to_agent" jsonschema:"Target agent ID"`
+	ActorTier       string             `json:"actor_tier,omitempty" jsonschema:"Sending agent trust tier"`
+	TargetTrustTier string             `json:"target_trust_tier,omitempty" jsonschema:"Target agent/action trust tier (blocks T2 if tainted)"`
+	Reason          string             `json:"reason,omitempty" jsonschema:"Short reason for handoff"`
+	ArtifactRefs    []core.ArtifactRef `json:"artifact_refs,omitempty" jsonschema:"Referenced artifacts"`
+	IdempotencyKey  string             `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+func registerHandoffRequestTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "handoff_request",
+		Description: "Delegate the next step of a task to another agent. Automatically enforces max_hops, max_turns, ping-pong deadlock detection, and T2 taint boundary gates.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in HandoffRequestInput) (*mcp.CallToolResult, sqlite.HandoffResult, error) {
+		res, err := store.RequestHandoff(ctx, sqlite.HandoffParams{
+			WorkspaceID:     in.WorkspaceID,
+			TaskID:          in.TaskID,
+			FromAgent:       in.FromAgent,
+			ToAgent:         in.ToAgent,
+			ActorTier:       trustTierOrDefault(in.ActorTier),
+			TargetTrustTier: core.TrustTier(in.TargetTrustTier),
+			Reason:          in.Reason,
+			ArtifactRefs:    in.ArtifactRefs,
+			IdempotencyKey:  in.IdempotencyKey,
+		})
+		if err != nil {
+			return nil, sqlite.HandoffResult{}, err
+		}
+		if !res.Allowed {
+			return textResult(fmt.Sprintf("Handoff paused at Human Gate %s (%s): %s", res.GateID, res.GateReason, res.Summary)), res, nil
+		}
+		return textResult(fmt.Sprintf("Handoff accepted -> %s (hop %d)", in.ToAgent, res.HopCount)), res, nil
+	})
+}
+
+// 9. gate_escalate
+type GateEscalateInput struct {
+	WorkspaceID    string   `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	TaskID         string   `json:"task_id" jsonschema:"Task ID to pause"`
+	AgentID        string   `json:"agent_id" jsonschema:"Calling agent ID"`
+	Reason         string   `json:"reason,omitempty" jsonschema:"budget_exceeded | hop_limit | taint_boundary | destructive_action | deadlock | agent_requested"`
+	Severity       string   `json:"severity,omitempty" jsonschema:"info | warning | critical"`
+	Summary        string   `json:"summary" jsonschema:"Clear explanation of why human input is needed"`
+	Options        []string `json:"options,omitempty" jsonschema:"Suggested human decisions"`
+	IdempotencyKey string   `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+type GateEscalateOutput struct {
+	GateID string `json:"gate_id"`
+}
+
+func registerGateEscalateTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "gate_escalate",
+		Description: "Pause autonomous execution on a task and open a structured Human-on-the-Loop Gate.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in GateEscalateInput) (*mcp.CallToolResult, GateEscalateOutput, error) {
+		gateID, err := store.EscalateGate(ctx, sqlite.EscalateGateParams{
+			WorkspaceID:    in.WorkspaceID,
+			TaskID:         in.TaskID,
+			AgentID:        in.AgentID,
+			Reason:         in.Reason,
+			Severity:       in.Severity,
+			Summary:        in.Summary,
+			Options:        in.Options,
+			IdempotencyKey: in.IdempotencyKey,
+		})
+		if err != nil {
+			return nil, GateEscalateOutput{}, err
+		}
+		return textResult(fmt.Sprintf("Opened Human Gate %s on task %s", gateID, in.TaskID)), GateEscalateOutput{GateID: gateID}, nil
+	})
+}
+
+// 10. thread_post
+type ThreadPostInput struct {
+	WorkspaceID    string             `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	ThreadID       string             `json:"thread_id,omitempty" jsonschema:"Thread ID (default thread_general)"`
+	TaskID         string             `json:"task_id,omitempty" jsonschema:"Optional linked task ID"`
+	AuthorID       string             `json:"author_id" jsonschema:"Posting agent or human ID"`
+	TrustTier      string             `json:"trust_tier,omitempty" jsonschema:"T0_UNTRUSTED | T1_SANDBOXED | T2_PRIVILEGED"`
+	Body           string             `json:"body" jsonschema:"Concise coordination message or decision statement"`
+	Mentions       []string           `json:"mentions,omitempty" jsonschema:"Mentioned agent IDs"`
+	ArtifactRefs   []core.ArtifactRef `json:"artifact_refs,omitempty" jsonschema:"Referenced artifacts"`
+	PinDecision    bool               `json:"pin_decision,omitempty" jsonschema:"If true, pins this body as a durable decision"`
+	DecisionScope  string             `json:"decision_scope,omitempty" jsonschema:"workspace | thread | task"`
+	Rationale      string             `json:"rationale,omitempty" jsonschema:"Rationale if pin_decision is true"`
+	IdempotencyKey string             `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+type ThreadPostOutput struct {
+	MessageID string `json:"message_id"`
+}
+
+func registerThreadPostTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "thread_post",
+		Description: "Post a concise coordination note referencing artifacts, optionally pinning it as a durable decision.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ThreadPostInput) (*mcp.CallToolResult, ThreadPostOutput, error) {
+		msgID, err := store.PostThread(ctx, sqlite.ThreadPostParams{
+			WorkspaceID:    in.WorkspaceID,
+			ThreadID:       in.ThreadID,
+			TaskID:         in.TaskID,
+			AuthorID:       in.AuthorID,
+			TrustTier:      trustTierOrDefault(in.TrustTier),
+			Body:           in.Body,
+			Mentions:       in.Mentions,
+			ArtifactRefs:   in.ArtifactRefs,
+			PinDecision:    in.PinDecision,
+			DecisionScope:  in.DecisionScope,
+			Rationale:      in.Rationale,
+			IdempotencyKey: in.IdempotencyKey,
+		})
+		if err != nil {
+			return nil, ThreadPostOutput{}, err
+		}
+		return textResult(fmt.Sprintf("Posted message %s (pinned=%v)", msgID, in.PinDecision)), ThreadPostOutput{MessageID: msgID}, nil
+	})
+}
