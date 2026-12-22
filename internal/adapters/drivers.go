@@ -64,7 +64,7 @@ func NewZCodeAdapter(cfg CLIConfig) adapter.AgentAdapter {
 	}, cfg)
 }
 
-// NewMuseAdapter returns the built-in Muse Code CLI driver (Muse AI Web connects via Phase 2 cloud MCP).
+// NewMuseAdapter returns the built-in Muse Code CLI driver (Muse AI Web connects via remote cloud MCP).
 func NewMuseAdapter(cfg CLIConfig) adapter.AgentAdapter {
 	if cfg.Binary == "" {
 		cfg.Binary = "muse-code"
@@ -118,7 +118,7 @@ func (m *MCPGenericAdapter) Wake(_ context.Context, _ adapter.WakePayload) (adap
 func (m *MCPGenericAdapter) Cancel(_ context.Context, _ string) error { return nil }
 func (m *MCPGenericAdapter) Teardown(_ context.Context) error         { return nil }
 
-// DefaultRegistry returns a Registry preloaded with all 5 Phase 1 built-in drivers.
+// DefaultRegistry returns a Registry preloaded with all 5 built-in drivers.
 func DefaultRegistry() *adapter.Registry {
 	reg := adapter.NewRegistry()
 	_ = reg.Add(NewAntigravityAdapter(CLIConfig{}))
