@@ -1,9 +1,12 @@
 # Binaries & build output
 bin/
-dist/
 *.exe
 *.out
 *.test
+
+# Embedded UI build output (keep directory via .gitkeep for fresh Go clones)
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
 
 # Local SQLite databases & WAL files
 *.db

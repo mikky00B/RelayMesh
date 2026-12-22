@@ -17,9 +17,24 @@ jobs:
         with:
           go-version: "1.26.x"
           cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build Mission Control UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
       - name: Vet
         run: go vet ./...
-      - name: Test
-        run: go test -race ./...
-      - name: Build relayd
-        run: go build -o bin/relayd ./cmd/relayd
+      - name: Test (Linux with race detector)
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 ./...
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        run: go test -count=1 ./...
+      - name: Build relayd and relay-cloud
+        run: |
+          go build -o bin/relayd ./cmd/relayd
+          go build -o bin/relay-cloud ./cmd/relay-cloud

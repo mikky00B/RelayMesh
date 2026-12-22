@@ -18,29 +18,58 @@ RelayMesh solves this with:
 - **Deterministic Policy & Taint Engine:** `T0_UNTRUSTED` → `T1_SANDBOXED` → `T2_PRIVILEGED` taint propagation, max-hop/turn circuit breakers, and ping-pong deadlock gates.
 - **TTL Advisory Leases & Monotonic Fencing Tokens** to coordinate parallel work safely.
 
-## Architecture (Phase 0 Implemented)
+## Architecture
 
 ```text
 RelayMesh/
-├── cmd/relayd/                  # Single static binary (stdio MCP, HTTP Streamable MCP, status)
+├── cmd/
+│   ├── relayd/                    # Local static binary (stdio/HTTP MCP, supervisor, worktrees, WS sync, embedded UI)
+│   └── relay-cloud/               # Cloud Hub binary (OAuth 2.1 MCP, A2A Gateway, Postgres sync, notifier, embedded UI)
 ├── internal/
-│   ├── core/                    # EventEnvelope, HLC clock, Policy/Taint engine, Brief compiler
-│   ├── store/sqlite/            # Pure-Go modernc.org/sqlite WAL store + projections
-│   └── mcpserver/               # 10 core MCP tools via official modelcontextprotocol/go-sdk
-├── schemas/
-│   └── event-envelope.schema.json  # Canonical JSON Schema for polyglot TS/Python SDKs
-└── .github/workflows/ci.yml
+│   ├── core/                      # EventEnvelope, HLC clock, Policy/Taint engine, Brief compiler
+│   ├── store/
+│   │   ├── sqlite/                # Pure-Go modernc.org/sqlite WAL store + projections
+│   │   └── postgres/              # pgx/v5 cloud store + advisory-locked monotonic seq
+│   ├── mcpserver/                 # 10 core MCP tools via modelcontextprotocol/go-sdk
+│   ├── cloudmcp/                  # OAuth 2.1 + PKCE (S256) + RFC 9728/8414/8707 middleware
+│   ├── a2a/                       # Linux Foundation A2A Gateway + outbound RemoteA2AAdapter (a2a-go/v2)
+│   ├── adapter/                   # AgentAdapter interface, Registry & stdio JSON-RPC 2.0 plugin loader
+│   ├── adapters/                  # Built-in drivers: antigravity, codex, zcode, muse, mcp-generic
+│   ├── supervisor/                # Goroutine DAG wake-up dispatcher & TTL lease reaper
+│   ├── worktree/                  # Isolated Git worktree sandbox manager & diff capture
+│   ├── verifier/                  # Deterministic check runner & test_report artifacts
+│   ├── security/                  # Scoped HMAC task tokens & prompt-injection schema sanitizer
+│   ├── sync/                      # Outbound Ed25519 WS HLC sync + optional AES-256-GCM E2E encryption
+│   ├── notify/                    # Pull-only Ready Brief queue + Slack/Discord/Telegram/Webhook alerts
+│   ├── api/                       # Mission Control REST + SSE API (/api/v1/*)
+│   └── webui/                     # //go:embed host for compiled React UI
+├── ui/                            # Vite + React 19 + Tailwind v4 + React Flow Mission Control UI
+├── schemas/                       # Canonical JSON Schemas (EventEnvelope, Adapter RPC)
+├── Dockerfile
+└── docker-compose.yml
 ```
 
 ## Quick Start
 
-### Build `relayd`
+### 1. Build UI & Binaries
 
 ```bash
+cd ui && npm ci && npm run build && cd ..
 go build -o bin/relayd ./cmd/relayd
+go build -o bin/relay-cloud ./cmd/relay-cloud
 ```
 
-### Run Local MCP over `stdio` (Antigravity, Codex, ZCode, Cursor, Claude Code)
+### 2. Run Local Daemon + Embedded Mission Control UI
+
+```bash
+./bin/relayd serve --supervise --repo . --addr 127.0.0.1:4310
+# Mission Control UI:  http://127.0.0.1:4310/
+# Local MCP endpoint:  http://127.0.0.1:4310/mcp
+# A2A Agent Card:      http://127.0.0.1:4310/.well-known/agent-card.json
+# Health/stats:        http://127.0.0.1:4310/healthz
+```
+
+### 3. Run Local MCP over `stdio` (Antigravity, Codex, ZCode, Cursor, Claude Code)
 
 ```json
 {
@@ -53,18 +82,27 @@ go build -o bin/relayd ./cmd/relayd
 }
 ```
 
-### Run Streamable HTTP MCP Server
+### 4. Inspect Adapters, Gates & Workspace Status
 
 ```bash
-./bin/relayd serve --addr 127.0.0.1:4310
-# MCP endpoint:  http://127.0.0.1:4310/mcp
-# Health/stats:  http://127.0.0.1:4310/healthz
+./bin/relayd adapter probe
+./bin/relayd gate list --workspace default --status open
+./bin/relayd gate resolve <gate_id> --decision approve --note "reviewed diff"
+./bin/relayd status --workspace default
 ```
 
-### Inspect Workspace Status
+### 5. Self-Host `relay-cloud` & Connect Hybrid Sync
 
 ```bash
-./bin/relayd status --workspace default
+# Generate an Ed25519 device keypair on your workstation
+./bin/relayd sync keygen
+
+# Start Postgres + relay-cloud via Docker Compose
+docker compose up --build
+
+# Or run directly and sync local relayd outbound (no port forwarding)
+./bin/relay-cloud serve --addr :8080 --public-url http://127.0.0.1:8080 --device-pubkeys "<deviceID>=<base64PubKey>"
+./bin/relayd serve --supervise --repo . --cloud-url ws://127.0.0.1:8080/sync/ws
 ```
 
 ## Core MCP Tools (10)
@@ -85,10 +123,10 @@ go build -o bin/relayd ./cmd/relayd
 ## Roadmap
 
 - **Phase 0 (Done):** Go core, pure-Go SQLite WAL Blackboard, policy/taint engine, 10 MCP tools, `relayd` CLI.
-- **Phase 1 (Next):** Wake-up dispatcher, `git worktree` sandboxing, built-in push drivers (`antigravity`, `codex`, `zcode`, `muse-code`), deterministic test verifier.
-- **Phase 2:** `relay-cloud` hub (OAuth 2.1 Streamable HTTP MCP, Postgres + `pgx`, outbound WebSocket HLC sync, ChatGPT Web & Muse Web, push/Slack/Telegram alerts).
-- **Phase 3:** Embedded React + React Flow Mission Control UI (`go:embed`), time-travel replay, debate fork-merge, A2A gateway.
-- **Phase 4:** Polyglot TypeScript/Python adapter SDKs, adapter conformance test suite, Docker Compose self-host launch.
+- **Phase 1 (Done):** Adapter Contract + stdio JSON-RPC protocol, wake-up supervisor, `git worktree` sandboxing, built-in push drivers (`antigravity`, `codex`, `zcode`, `muse`, `mcp-generic`), deterministic test verifier, `relayd gate` CLI.
+- **Phase 2 (Done):** `relay-cloud` hub, Postgres (`pgx/v5`), outbound Ed25519 WebSocket HLC sync (+ optional AES-256-GCM E2E), OAuth 2.1 Streamable HTTP MCP (`RFC 9728`/`8414`/`8707`), pull-only brief queue & Slack/Discord/Telegram/Webhook notifier, Docker Compose kit.
+- **Phase 3 (Done):** Embedded React + React Flow Mission Control UI (`//go:embed`), blind Debate & Replay fork modes, scoped HMAC task tokens, deterministic schema sanitizer, spend-cap gates, and Linux Foundation A2A Gateway (`a2a-go/v2`).
+- **Phase 4 (Next):** Polyglot TypeScript/Python adapter SDKs, adapter conformance test suite, GoReleaser binaries, and public `v0.1.0` launch docs.
 
 ## License
 

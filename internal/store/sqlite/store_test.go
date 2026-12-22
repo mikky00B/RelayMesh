@@ -224,3 +224,162 @@ func TestBriefCursorAdvances(t *testing.T) {
 		t.Fatalf("expected empty delta on brief2: from=%d to=%d\n%s", from2, to2, b2)
 	}
 }
+
+func TestListRunnableTasksRespectsDAG(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	_, t1, err := s.CreateTask(ctx, CreateTaskParams{
+		WorkspaceID: "default",
+		TaskID:      "t_first",
+		Title:       "First",
+		Contract:    core.HandoffContract{Goal: "step 1"},
+		Actor:       core.Actor{Kind: core.ActorAgent, ID: "codex", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatalf("create t1: %v", err)
+	}
+	_, _, err = s.CreateTask(ctx, CreateTaskParams{
+		WorkspaceID: "default",
+		TaskID:      "t_second",
+		Title:       "Second",
+		Contract:    core.HandoffContract{Goal: "step 2", DependsOn: []string{t1}},
+		Actor:       core.Actor{Kind: core.ActorAgent, ID: "zcode", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatalf("create t2: %v", err)
+	}
+
+	runnable, err := s.ListRunnableTasks(ctx, "default")
+	if err != nil || len(runnable) != 1 || runnable[0].TaskID != "t_first" {
+		t.Fatalf("expected only t_first runnable, got err=%v tasks=%+v", err, runnable)
+	}
+
+	if err := s.CompleteTask(ctx, "default", t1, "codex", "done", nil, ""); err != nil {
+		t.Fatalf("complete t1: %v", err)
+	}
+	runnable2, err := s.ListRunnableTasks(ctx, "default")
+	if err != nil || len(runnable2) != 1 || runnable2[0].TaskID != "t_second" {
+		t.Fatalf("expected t_second unlocked, got err=%v tasks=%+v", err, runnable2)
+	}
+}
+
+func TestReapExpiredLeasesRequeuesTask(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	_, taskID, err := s.CreateTask(ctx, CreateTaskParams{
+		WorkspaceID: "default",
+		Title:       "Stuck task",
+		Contract:    core.HandoffContract{Goal: "do work"},
+		Actor:       core.Actor{Kind: core.ActorAgent, ID: "codex", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	if _, err := s.ClaimTask(ctx, "default", taskID, "codex", core.TrustT1Sandboxed, 40, "", ""); err != nil {
+		t.Fatalf("claim task: %v", err)
+	}
+	time.Sleep(70 * time.Millisecond)
+
+	reaped, err := s.ReapExpiredLeases(ctx, "default")
+	if err != nil || reaped != 1 {
+		t.Fatalf("expected 1 reaped lease, got reaped=%d err=%v", reaped, err)
+	}
+	task, err := s.GetTask(ctx, "default", taskID)
+	if err != nil || task.State != core.TaskStateQueued {
+		t.Fatalf("expected task requeued, got err=%v task=%+v", err, task)
+	}
+}
+
+func TestResolveGateUpdatesTaskAndGate(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	_, taskID, _ := s.CreateTask(ctx, CreateTaskParams{
+		WorkspaceID: "default",
+		Title:       "Paused task",
+		Contract:    core.HandoffContract{Goal: "needs approval"},
+		Actor:       core.Actor{Kind: core.ActorAgent, ID: "codex", TrustTier: core.TrustT1Sandboxed},
+	})
+	gateID, err := s.EscalateGate(ctx, EscalateGateParams{
+		WorkspaceID: "default",
+		TaskID:      taskID,
+		AgentID:     "codex",
+		Summary:     "need human approval",
+	})
+	if err != nil {
+		t.Fatalf("escalate gate: %v", err)
+	}
+	open, err := s.ListGates(ctx, "default", "open")
+	if err != nil || len(open) != 1 || open[0].GateID != gateID {
+		t.Fatalf("expected 1 open gate, got err=%v gates=%+v", err, open)
+	}
+	if err := s.ResolveGate(ctx, "default", gateID, "owner", "approve", "go ahead", ""); err != nil {
+		t.Fatalf("resolve gate: %v", err)
+	}
+	openAfter, _ := s.ListGates(ctx, "default", "open")
+	if len(openAfter) != 0 {
+		t.Fatalf("expected 0 open gates after resolve, got %+v", openAfter)
+	}
+	task, _ := s.GetTask(ctx, "default", taskID)
+	if task.State != core.TaskStateQueued {
+		t.Fatalf("expected task queued after approve, got %s", task.State)
+	}
+}
+
+func TestRecordTaskSpendTriggersBudgetGate(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	_, taskID, err := s.CreateTask(ctx, CreateTaskParams{
+		WorkspaceID: "default",
+		Title:       "Budgeted task",
+		Contract: core.HandoffContract{
+			Goal:   "Stay under $0.50",
+			Budget: core.Budget{MaxCostUSD: 0.50},
+		},
+		Actor: core.Actor{Kind: core.ActorAgent, ID: "codex", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked1, _, err := s.RecordTaskSpend(ctx, "default", taskID, "codex", 0.30)
+	if err != nil || blocked1 {
+		t.Fatalf("expected allowed under cap, got blocked=%v err=%v", blocked1, err)
+	}
+	blocked2, gateID, err := s.RecordTaskSpend(ctx, "default", taskID, "codex", 0.35)
+	if err != nil || !blocked2 || gateID == "" {
+		t.Fatalf("expected budget_exceeded gate, got blocked=%v gate=%q err=%v", blocked2, gateID, err)
+	}
+	task, _ := s.GetTask(ctx, "default", taskID)
+	if task.State != core.TaskStateInputRequired {
+		t.Fatalf("expected task paused in input_required, got %s", task.State)
+	}
+}
+
+func TestForkTaskDebateAndReplay(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	_, srcID, _ := s.CreateTask(ctx, CreateTaskParams{
+		WorkspaceID: "default",
+		Title:       "Design cache",
+		Contract:    core.HandoffContract{Goal: "Compare cache options"},
+		Actor:       core.Actor{Kind: core.ActorAgent, ID: "chatgpt-web", TrustTier: core.TrustT0Untrusted},
+	})
+
+	debateIDs, err := s.ForkTask(ctx, "default", srcID, "debate", []string{"codex", "zcode"}, 1, core.Actor{})
+	if err != nil || len(debateIDs) != 2 {
+		t.Fatalf("expected 2 debate branches, got ids=%v err=%v", debateIDs, err)
+	}
+	child, err := s.GetTask(ctx, "default", debateIDs[0])
+	if err != nil || !child.Tainted || !strings.HasPrefix(child.Branch, "debate/") {
+		t.Fatalf("expected tainted debate branch, got %+v err=%v", child, err)
+	}
+
+	replayIDs, err := s.ForkTask(ctx, "default", srcID, "replay", nil, 1, core.Actor{})
+	if err != nil || len(replayIDs) != 1 {
+		t.Fatalf("expected 1 replay branch, got ids=%v err=%v", replayIDs, err)
+	}
+}

@@ -1,0 +1,108 @@
+export interface TaskSummary {
+  task_id: string;
+  title: string;
+  state: string;
+  assigned_agent: string;
+  depends_on?: string[];
+  hop_count: number;
+  turn_count: number;
+  cost_usd: number;
+  tainted: boolean;
+  branch?: string;
+  contract: {
+    goal: string;
+    preferred_agent?: string;
+    budget?: {
+      max_hops?: number;
+      max_turns?: number;
+      max_cost_usd?: number;
+    };
+  };
+}
+
+export interface ArtifactSummary {
+  artifact_id: string;
+  kind: string;
+  title: string;
+  latest_version: number;
+  tainted: boolean;
+}
+
+export interface ArtifactVersion {
+  artifact_id: string;
+  kind: string;
+  title: string;
+  version: number;
+  mime_type: string;
+  patch_format: string;
+  content: string;
+  sha256: string;
+  tainted: boolean;
+  taint_sources?: string[];
+}
+
+export interface LeaseSummary {
+  resource_uri: string;
+  holder_id: string;
+  task_id: string;
+  fencing_token: number;
+  expires_at: string;
+}
+
+export interface GateSummary {
+  gate_id: string;
+  task_id: string;
+  reason: string;
+  severity: string;
+  status?: string;
+  summary: string;
+}
+
+export interface AdapterManifest {
+  id: string;
+  adapter_name: string;
+  display_name: string;
+  version: string;
+  wake_mode: string;
+  default_trust_tier: string;
+  capabilities?: string[];
+}
+
+export interface EventEnvelope {
+  event_id: string;
+  seq: number;
+  workspace_id: string;
+  task_id?: string;
+  ts: string;
+  hlc: string;
+  actor: {
+    kind: string;
+    id: string;
+    trust_tier: string;
+  };
+  taint: {
+    tainted: boolean;
+    sources: string[];
+  };
+  type: string;
+  payload: Record<string, unknown>;
+}
+
+export interface OverviewResponse {
+  workspace_id: string;
+  stats: {
+    workspace_id: string;
+    event_count: number;
+    artifact_count: number;
+    active_leases: number;
+    open_gates: number;
+    tasks_by_state: Record<string, number>;
+  };
+  tasks: TaskSummary[];
+  artifacts: ArtifactSummary[];
+  leases: LeaseSummary[];
+  open_gates: GateSummary[];
+  resolved_gates: GateSummary[];
+  adapters: AdapterManifest[];
+  events: EventEnvelope[];
+}

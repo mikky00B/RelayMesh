@@ -10,48 +10,52 @@ const DefaultMaxBriefChars = 12000
 
 // TaskSummary is a compact projection row passed into CompileBrief.
 type TaskSummary struct {
-	TaskID        string
-	Title         string
-	State         string
-	AssignedAgent string
-	HopCount      int
-	TurnCount     int
-	Tainted       bool
-	Contract      HandoffContract
+	TaskID        string          `json:"task_id"`
+	Title         string          `json:"title"`
+	State         string          `json:"state"`
+	AssignedAgent string          `json:"assigned_agent"`
+	DependsOn     []string        `json:"depends_on,omitempty"`
+	HopCount      int             `json:"hop_count"`
+	TurnCount     int             `json:"turn_count"`
+	CostUSD       float64         `json:"cost_usd"`
+	Tainted       bool            `json:"tainted"`
+	Branch        string          `json:"branch,omitempty"`
+	Contract      HandoffContract `json:"contract"`
 }
 
 // ArtifactSummary describes a versioned artifact header (not full body).
 type ArtifactSummary struct {
-	ArtifactID    string
-	Kind          string
-	Title         string
-	LatestVersion int
-	Tainted       bool
+	ArtifactID    string `json:"artifact_id"`
+	Kind          string `json:"kind"`
+	Title         string `json:"title"`
+	LatestVersion int    `json:"latest_version"`
+	Tainted       bool   `json:"tainted"`
 }
 
 // LeaseSummary describes an active advisory lock.
 type LeaseSummary struct {
-	ResourceURI  string
-	HolderID     string
-	TaskID       string
-	FencingToken int64
-	ExpiresAt    string
+	ResourceURI  string `json:"resource_uri"`
+	HolderID     string `json:"holder_id"`
+	TaskID       string `json:"task_id"`
+	FencingToken int64  `json:"fencing_token"`
+	ExpiresAt    string `json:"expires_at"`
 }
 
 // GateSummary describes an open human-on-the-loop gate.
 type GateSummary struct {
-	GateID   string
-	TaskID   string
-	Reason   string
-	Severity string
-	Summary  string
+	GateID   string `json:"gate_id"`
+	TaskID   string `json:"task_id"`
+	Reason   string `json:"reason"`
+	Severity string `json:"severity"`
+	Status   string `json:"status,omitempty"`
+	Summary  string `json:"summary"`
 }
 
 // DecisionSummary describes a pinned workspace/thread/task decision.
 type DecisionSummary struct {
-	DecisionID string
-	Scope      string
-	Statement  string
+	DecisionID string `json:"decision_id"`
+	Scope      string `json:"scope"`
+	Statement  string `json:"statement"`
 }
 
 // BriefInput holds all inputs for the Context Projection Compiler.

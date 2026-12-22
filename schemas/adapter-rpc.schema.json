@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relaymesh.dev/schemas/adapter-rpc.schema.json",
+  "title": "RelayMeshAdapterRPC",
+  "description": "Newline-delimited stdio JSON-RPC 2.0 wire protocol for external polyglot RelayMesh agent adapters (TypeScript, Python, Rust, Go).",
+  "type": "object",
+  "required": ["jsonrpc", "id", "method"],
+  "properties": {
+    "jsonrpc": { "const": "2.0" },
+    "id": { "type": ["integer", "string"] },
+    "method": {
+      "type": "string",
+      "enum": ["probe", "register", "wake", "cancel", "teardown"]
+    },
+    "params": { "type": "object" }
+  },
+  "$defs": {
+    "Manifest": {
+      "type": "object",
+      "required": ["id", "adapter_name", "display_name", "version", "wake_mode", "default_trust_tier"],
+      "properties": {
+        "id": { "type": "string" },
+        "adapter_name": { "type": "string" },
+        "display_name": { "type": "string" },
+        "version": { "type": "string" },
+        "wake_mode": { "type": "string", "enum": ["push_rpc", "push_cli", "push_a2a", "pull_mcp_only"] },
+        "default_trust_tier": { "type": "string", "enum": ["T0_UNTRUSTED", "T1_SANDBOXED", "T2_PRIVILEGED"] },
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "supports_worktrees": { "type": "boolean" },
+        "supports_streaming": { "type": "boolean" },
+        "max_context_tokens": { "type": "integer" }
+      }
+    },
+    "ProbeResult": {
+      "type": "object",
+      "required": ["available"],
+      "properties": {
+        "available": { "type": "boolean" },
+        "details": { "type": "string" }
+      }
+    },
+    "WakePayload": {
+      "type": "object",
+      "required": ["wakeup_id", "workspace_id", "task_id", "brief_markdown"],
+      "properties": {
+        "wakeup_id": { "type": "string" },
+        "workspace_id": { "type": "string" },
+        "task_id": { "type": "string" },
+        "brief_markdown": { "type": "string" },
+        "brief_artifact_ref": { "type": "string" },
+        "worktree_path": { "type": "string" },
+        "mcp_url": { "type": "string" },
+        "scoped_token": { "type": "string" },
+        "timeout_ms": { "type": "integer" }
+      }
+    },
+    "WakeAck": {
+      "type": "object",
+      "required": ["accepted"],
+      "properties": {
+        "accepted": { "type": "boolean" },
+        "run_ref": { "type": "string" },
+        "fallback_reason": { "type": "string" }
+      }
+    }
+  }
+}

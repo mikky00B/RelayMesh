@@ -1,0 +1,335 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/spf13/cobra"
+
+	"github.com/mikky00B/RelayMesh/internal/a2a"
+	"github.com/mikky00B/RelayMesh/internal/adapters"
+	"github.com/mikky00B/RelayMesh/internal/api"
+	"github.com/mikky00B/RelayMesh/internal/cloudmcp"
+	"github.com/mikky00B/RelayMesh/internal/core"
+	"github.com/mikky00B/RelayMesh/internal/mcpserver"
+	"github.com/mikky00B/RelayMesh/internal/notify"
+	"github.com/mikky00B/RelayMesh/internal/store/postgres"
+	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
+	syncpkg "github.com/mikky00B/RelayMesh/internal/sync"
+	"github.com/mikky00B/RelayMesh/internal/webui"
+)
+
+type cloudStore interface {
+	syncpkg.SyncStore
+	ListGates(ctx context.Context, workspaceID, status string) ([]core.GateSummary, error)
+	ResolveGate(ctx context.Context, workspaceID, gateID, resolvedBy, decision, note, idem string) error
+	WorkspaceStats(ctx context.Context, workspaceID string) (sqlite.WorkspaceStats, error)
+}
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
+
+	root := &cobra.Command{
+		Use:   "relay-cloud",
+		Short: "RelayMesh Cloud Hub — OAuth 2.1 remote MCP, WebSocket HLC sync relay, brief queue & notifier",
+	}
+
+	var addr, publicURL, dbPath, databaseURL, apiKey, devicePubkeysRaw string
+	var allowDevSync bool
+
+	serveCmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Start the relay-cloud HTTP/WebSocket server",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			if databaseURL == "" {
+				databaseURL = os.Getenv("DATABASE_URL")
+			}
+			if apiKey == "" {
+				apiKey = os.Getenv("RELAYCLOUD_API_KEY")
+			}
+			if devicePubkeysRaw == "" {
+				devicePubkeysRaw = os.Getenv("RELAYCLOUD_DEVICE_PUBKEYS")
+			}
+
+			var store cloudStore
+			var uiStore *sqlite.Store
+			var mcpHandler http.Handler
+			if databaseURL != "" {
+				pgStore, err := postgres.Open(ctx, databaseURL, "relay-cloud")
+				if err != nil {
+					return err
+				}
+				defer pgStore.Close()
+				store = pgStore
+				slog.Info("relay-cloud using PostgreSQL store")
+			} else {
+				sqStore, err := sqlite.Open(dbPath, "relay-cloud")
+				if err != nil {
+					return err
+				}
+				defer sqStore.Close()
+				store = sqStore
+				uiStore = sqStore
+				mcpSrv := mcpserver.New(sqStore)
+				mcpHandler = mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+					return mcpSrv
+				}, &mcp.StreamableHTTPOptions{Stateless: true})
+				slog.Info("relay-cloud using SQLite dev fallback store", "db", dbPath)
+			}
+
+			if mcpHandler == nil {
+				// Postgres-backed cloud mode serves MCP tools & Mission Control UI via a synced SQLite projection mirror.
+				mirror, err := sqlite.Open(dbPath, "relay-cloud-mcp")
+				if err != nil {
+					return err
+				}
+				defer mirror.Close()
+				uiStore = mirror
+				mcpSrv := mcpserver.New(mirror)
+				mcpHandler = mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+					return mcpSrv
+				}, &mcp.StreamableHTTPOptions{Stateless: true})
+			}
+
+			notifier := buildNotifierFromEnv()
+			briefs := notify.NewBriefQueue()
+			deviceKeys := parseDevicePubKeys(devicePubkeysRaw)
+
+			hub := syncpkg.NewHub(store, syncpkg.HubConfig{
+				AllowUnverified: allowDevSync,
+				LookupDeviceKey: func(deviceID string) (ed25519.PublicKey, bool) {
+					k, ok := deviceKeys[deviceID]
+					return k, ok
+				},
+				OnEvent: func(evCtx context.Context, env core.EventEnvelope) {
+					if databaseURL != "" && uiStore != nil {
+						mirrorEnv := env
+						mirrorEnv.Seq = 0
+						_, _ = uiStore.Append(evCtx, mirrorEnv)
+					}
+					switch env.Type {
+					case core.EventGateTriggered:
+						var p core.GateTriggeredPayload
+						if json.Unmarshal(env.Payload, &p) == nil {
+							_ = notifier.Notify(evCtx, notify.Alert{
+								Kind:        core.EventGateTriggered,
+								WorkspaceID: env.WorkspaceID,
+								TaskID:      p.TaskID,
+								GateID:      p.GateID,
+								Reason:      p.Reason,
+								Severity:    p.Severity,
+								Summary:     p.ContextSummary,
+								ActionURL:   strings.TrimRight(publicURL, "/") + "/v1/gates",
+							})
+						}
+					case core.EventWakeupFallbackToHuman:
+						var p core.WakeupFallbackPayload
+						if json.Unmarshal(env.Payload, &p) == nil {
+							qb, _, _ := briefs.Enqueue(evCtx, env.WorkspaceID, p.TaskID, p.AgentID, "")
+							_ = notifier.Notify(evCtx, notify.Alert{
+								Kind:        core.EventWakeupFallbackToHuman,
+								WorkspaceID: env.WorkspaceID,
+								TaskID:      p.TaskID,
+								AgentID:     p.AgentID,
+								Reason:      p.Reason,
+								Severity:    "info",
+								Summary:     fmt.Sprintf("Pull-only brief queued for %s", p.AgentID),
+								PromptStub:  qb.PromptStub,
+								ActionURL:   strings.TrimRight(publicURL, "/") + "/v1/briefs/" + p.AgentID,
+							})
+						}
+					}
+				},
+			})
+
+			mux := http.NewServeMux()
+			oauth := cloudmcp.NewOAuthServer(cloudmcp.OAuthConfig{
+				IssuerURL:    publicURL,
+				ResourceURL:  strings.TrimRight(publicURL, "/") + "/mcp",
+				ResourceName: "RelayMesh Cloud MCP",
+				Scopes:       []string{"mcp:tools"},
+			})
+			oauth.Mount(mux, mcpHandler)
+			mux.Handle("/sync/ws", hub)
+			api.New(uiStore, adapters.DefaultRegistry()).Mount(mux)
+			a2a.NewGateway(uiStore, publicURL, "default").Mount(mux)
+			mux.Handle("/", webui.Handler())
+
+			// Health & Stats
+			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+				stats, err := store.WorkspaceStats(r.Context(), r.URL.Query().Get("workspace"))
+				w.Header().Set("Content-Type", "application/json")
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "relay-cloud", "stats": stats})
+			})
+
+			// Pull-only Brief Queue endpoints
+			mux.HandleFunc("GET /v1/briefs/{agent_id}", requireAPIKey(apiKey, func(w http.ResponseWriter, r *http.Request) {
+				agentID := r.PathValue("agent_id")
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(briefs.ListPending(agentID))
+			}))
+			mux.HandleFunc("POST /v1/briefs/{brief_id}/ack", requireAPIKey(apiKey, func(w http.ResponseWriter, r *http.Request) {
+				if err := briefs.Ack(r.PathValue("brief_id")); err != nil {
+					http.Error(w, err.Error(), http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			}))
+
+			// Human Gate inspection & mobile resolution endpoints
+			mux.HandleFunc("GET /v1/gates", requireAPIKey(apiKey, func(w http.ResponseWriter, r *http.Request) {
+				ws := r.URL.Query().Get("workspace")
+				status := r.URL.Query().Get("status")
+				if status == "" {
+					status = "open"
+				}
+				gates, err := store.ListGates(r.Context(), ws, status)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(gates)
+			}))
+			mux.HandleFunc("POST /v1/gates/{gate_id}/resolve", requireAPIKey(apiKey, func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					WorkspaceID string `json:"workspace_id"`
+					Decision    string `json:"decision"`
+					ResolvedBy  string `json:"resolved_by"`
+					Note        string `json:"note"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, "invalid JSON body", http.StatusBadRequest)
+					return
+				}
+				if req.Decision == "" {
+					req.Decision = "approve"
+				}
+				if req.ResolvedBy == "" {
+					req.ResolvedBy = "human"
+				}
+				if err := store.ResolveGate(r.Context(), req.WorkspaceID, r.PathValue("gate_id"), req.ResolvedBy, req.Decision, req.Note, ""); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "gate_id": r.PathValue("gate_id"), "decision": req.Decision})
+			}))
+
+			httpSrv := &http.Server{
+				Addr:              addr,
+				Handler:           mux,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				slog.Info("relay-cloud listening", "addr", addr, "public_url", publicURL, "devices", len(deviceKeys), "dev_sync", allowDevSync)
+				if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					errCh <- err
+				}
+			}()
+
+			select {
+			case err := <-errCh:
+				return err
+			case <-ctx.Done():
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				return httpSrv.Shutdown(shutdownCtx)
+			}
+		},
+	}
+
+	serveCmd.Flags().StringVar(&addr, "addr", ":8080", "Listen address")
+	serveCmd.Flags().StringVar(&publicURL, "public-url", "http://127.0.0.1:8080", "Public base URL for OAuth 2.1 metadata")
+	serveCmd.Flags().StringVar(&dbPath, "db", "./relay-cloud.db", "SQLite path (dev fallback & MCP mirror)")
+	serveCmd.Flags().StringVar(&databaseURL, "database-url", "", "PostgreSQL connection URL (or DATABASE_URL env)")
+	serveCmd.Flags().StringVar(&apiKey, "api-key", "", "Bearer API key for /v1/* endpoints (or RELAYCLOUD_API_KEY env)")
+	serveCmd.Flags().StringVar(&devicePubkeysRaw, "device-pubkeys", "", "Comma-separated deviceID=base64Ed25519PubKey entries")
+	serveCmd.Flags().BoolVar(&allowDevSync, "allow-dev-sync", false, "Allow unverified /sync/ws connections (local dev only)")
+	root.AddCommand(serveCmd)
+
+	if err := root.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func requireAPIKey(apiKey string, next http.HandlerFunc) http.HandlerFunc {
+	if apiKey == "" {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		authHdr := r.Header.Get("Authorization")
+		if authHdr != "Bearer "+apiKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func parseDevicePubKeys(raw string) map[string]ed25519.PublicKey {
+	out := make(map[string]ed25519.PublicKey)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(parts[1]))
+		if err == nil && len(b) == ed25519.PublicKeySize {
+			out[strings.TrimSpace(parts[0])] = ed25519.PublicKey(b)
+		}
+	}
+	return out
+}
+
+func buildNotifierFromEnv() notify.Notifier {
+	var channels []notify.Notifier
+	if u := os.Getenv("RELAYCLOUD_SLACK_WEBHOOK"); u != "" {
+		channels = append(channels, &notify.WebhookNotifier{Kind: notify.ChannelSlack, URL: u})
+	}
+	if u := os.Getenv("RELAYCLOUD_DISCORD_WEBHOOK"); u != "" {
+		channels = append(channels, &notify.WebhookNotifier{Kind: notify.ChannelDiscord, URL: u})
+	}
+	if tok, chat := os.Getenv("RELAYCLOUD_TELEGRAM_BOT_TOKEN"), os.Getenv("RELAYCLOUD_TELEGRAM_CHAT_ID"); tok != "" && chat != "" {
+		channels = append(channels, &notify.WebhookNotifier{
+			Kind:           notify.ChannelTelegram,
+			URL:            fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", tok),
+			TelegramChatID: chat,
+		})
+	}
+	if u := os.Getenv("RELAYCLOUD_WEBHOOK_URL"); u != "" {
+		channels = append(channels, &notify.WebhookNotifier{
+			Kind:       notify.ChannelWebhook,
+			URL:        u,
+			HMACSecret: os.Getenv("RELAYCLOUD_WEBHOOK_SECRET"),
+		})
+	}
+	return notify.MultiNotifier{Channels: channels}
+}

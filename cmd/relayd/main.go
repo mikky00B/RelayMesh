@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -15,8 +16,14 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 
+	"github.com/mikky00B/RelayMesh/internal/a2a"
+	"github.com/mikky00B/RelayMesh/internal/adapters"
+	"github.com/mikky00B/RelayMesh/internal/api"
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
+	"github.com/mikky00B/RelayMesh/internal/supervisor"
+	syncpkg "github.com/mikky00B/RelayMesh/internal/sync"
+	"github.com/mikky00B/RelayMesh/internal/webui"
 )
 
 func main() {
@@ -58,9 +65,16 @@ func main() {
 	})
 
 	var addr string
+	var supervise bool
+	var repoRoot string
+	var serveWorkspace string
+	var cloudURL string
+	var deviceKeyPath string
+	var syncE2EKeyB64 string
+	defaultKeyPath := filepath.Join(home, ".relaymesh", "device_key.json")
 	serveCmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Run the Streamable HTTP MCP server and /healthz endpoint",
+		Short: "Run the Streamable HTTP MCP server, optional wake-up supervisor, outbound cloud sync, and /healthz endpoint",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store, err := sqlite.Open(dbPath, nodeID)
 			if err != nil {
@@ -73,9 +87,12 @@ func main() {
 				return mcpSrv
 			}, &mcp.StreamableHTTPOptions{Stateless: true})
 
+			reg := adapters.DefaultRegistry()
 			mux := http.NewServeMux()
 			mux.Handle("/mcp", mcpHandler)
-			mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+			api.New(store, reg).Mount(mux)
+			a2a.NewGateway(store, "http://"+addr, serveWorkspace).Mount(mux)
+			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 				ws := r.URL.Query().Get("workspace")
 				stats, err := store.WorkspaceStats(r.Context(), ws)
 				w.Header().Set("Content-Type", "application/json")
@@ -84,8 +101,9 @@ func main() {
 					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 					return
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "server": mcpserver.ServerName, "version": mcpserver.ServerVersion, "stats": stats})
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "server": mcpserver.ServerName, "version": mcpserver.ServerVersion, "supervising": supervise, "cloud_sync": cloudURL != "", "stats": stats})
 			})
+			mux.Handle("/", webui.Handler())
 
 			httpSrv := &http.Server{
 				Addr:              addr,
@@ -96,9 +114,43 @@ func main() {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
+			if supervise {
+				sup := supervisor.New(store, reg, supervisor.Config{
+					WorkspaceID: serveWorkspace,
+					RepoRoot:    repoRoot,
+					MCPURL:      "http://" + addr + "/mcp",
+				})
+				go func() {
+					_ = sup.Run(ctx)
+				}()
+			}
+
+			if cloudURL != "" {
+				_, priv, err := syncpkg.LoadOrCreateDeviceKey(deviceKeyPath)
+				if err != nil {
+					return err
+				}
+				e2eKey, err := syncpkg.ParseE2EKey(syncE2EKeyB64)
+				if err != nil {
+					return err
+				}
+				syncClient := syncpkg.NewClient(store, syncpkg.ClientConfig{
+					CloudWSURL:  cloudURL,
+					PeerID:      "cloud",
+					WorkspaceID: serveWorkspace,
+					DeviceID:    nodeID,
+					PrivateKey:  priv,
+					E2EKey:      e2eKey,
+				})
+				go func() {
+					slog.Info("outbound cloud sync started", "cloud_url", cloudURL, "device_id", nodeID, "e2e", len(e2eKey) == 32)
+					_ = syncClient.Run(ctx)
+				}()
+			}
+
 			errCh := make(chan error, 1)
 			go func() {
-				slog.Info("relayd serve listening", "addr", addr, "db", dbPath)
+				slog.Info("relayd serve listening", "addr", addr, "db", dbPath, "supervise", supervise, "cloud_sync", cloudURL != "")
 				if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 					errCh <- err
 				}
@@ -116,7 +168,119 @@ func main() {
 		},
 	}
 	serveCmd.Flags().StringVar(&addr, "addr", "127.0.0.1:4310", "Listen address for HTTP MCP server")
+	serveCmd.Flags().BoolVar(&supervise, "supervise", false, "Enable background wake-up supervisor and TTL lease reaper")
+	serveCmd.Flags().StringVar(&repoRoot, "repo", "", "Git repository root for isolated worktree sandboxes")
+	serveCmd.Flags().StringVar(&serveWorkspace, "workspace", "default", "Workspace ID for supervisor/sync")
+	serveCmd.Flags().StringVar(&cloudURL, "cloud-url", "", "Outbound relay-cloud WebSocket URL (e.g. wss://hub.example.com/sync/ws)")
+	serveCmd.Flags().StringVar(&deviceKeyPath, "device-key", defaultKeyPath, "Path to Ed25519 device keypair JSON")
+	serveCmd.Flags().StringVar(&syncE2EKeyB64, "sync-e2e-key", "", "Optional base64 32-byte AES-256-GCM key for E2E encrypted payloads")
 	root.AddCommand(serveCmd)
+
+	syncCmd := &cobra.Command{
+		Use:   "sync",
+		Short: "Manage outbound relay-cloud synchronization",
+	}
+	var keygenPath string
+	keygenCmd := &cobra.Command{
+		Use:   "keygen",
+		Short: "Load or generate an Ed25519 device keypair for relay-cloud registration",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			pub, _, err := syncpkg.LoadOrCreateDeviceKey(keygenPath)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stdout, "%s=%s\n", nodeID, base64.StdEncoding.EncodeToString(pub))
+			return nil
+		},
+	}
+	keygenCmd.Flags().StringVar(&keygenPath, "device-key", defaultKeyPath, "Path to Ed25519 device keypair JSON")
+	syncCmd.AddCommand(keygenCmd)
+	root.AddCommand(syncCmd)
+
+	adapterCmd := &cobra.Command{
+		Use:   "adapter",
+		Short: "Inspect and probe registered agent adapters",
+	}
+	adapterCmd.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List registered adapter manifests",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			reg := adapters.DefaultRegistry()
+			all := reg.All()
+			manifests := make([]any, 0, len(all))
+			for _, a := range all {
+				manifests = append(manifests, a.Manifest())
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(manifests)
+		},
+	})
+	adapterCmd.AddCommand(&cobra.Command{
+		Use:   "probe",
+		Short: "Probe local availability for all registered adapters",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			reg := adapters.DefaultRegistry()
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(reg.ProbeAll(cmd.Context()))
+		},
+	})
+	root.AddCommand(adapterCmd)
+
+	gateCmd := &cobra.Command{
+		Use:   "gate",
+		Short: "Inspect and resolve human-on-the-loop gates",
+	}
+	var gateWS, gateStatus string
+	gateListCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List human gates",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			store, err := sqlite.Open(dbPath, nodeID)
+			if err != nil {
+				return err
+			}
+			defer store.Close()
+
+			gates, err := store.ListGates(cmd.Context(), gateWS, gateStatus)
+			if err != nil {
+				return err
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(gates)
+		},
+	}
+	gateListCmd.Flags().StringVar(&gateWS, "workspace", "default", "Workspace ID")
+	gateListCmd.Flags().StringVar(&gateStatus, "status", "open", "Gate status filter (open|resolved|'')")
+	gateCmd.AddCommand(gateListCmd)
+
+	var resWS, decision, resolvedBy, note string
+	gateResolveCmd := &cobra.Command{
+		Use:   "resolve <gate_id>",
+		Short: "Resolve an open human gate (approve|reject|edit_and_resume|abort)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			store, err := sqlite.Open(dbPath, nodeID)
+			if err != nil {
+				return err
+			}
+			defer store.Close()
+
+			if err := store.ResolveGate(cmd.Context(), resWS, args[0], resolvedBy, decision, note, ""); err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stdout, "Resolved gate %s (%s)\n", args[0], decision)
+			return nil
+		},
+	}
+	gateResolveCmd.Flags().StringVar(&resWS, "workspace", "default", "Workspace ID")
+	gateResolveCmd.Flags().StringVar(&decision, "decision", "approve", "approve | reject | edit_and_resume | abort")
+	gateResolveCmd.Flags().StringVar(&resolvedBy, "by", "human", "Resolver identity")
+	gateResolveCmd.Flags().StringVar(&note, "note", "", "Optional override instructions or rationale")
+	gateCmd.AddCommand(gateResolveCmd)
+	root.AddCommand(gateCmd)
 
 	var workspace string
 	statusCmd := &cobra.Command{

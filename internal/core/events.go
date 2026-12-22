@@ -41,6 +41,7 @@ const (
 	EventTaskCompleted        = "task.completed"
 	EventTaskFailed           = "task.failed"
 	EventTaskForked           = "task.forked"
+	EventTaskSpendRecorded    = "task.spend_recorded"
 
 	// Concurrency & Advisory Leases
 	EventLeaseAcquired = "lease.acquired"
@@ -256,4 +257,104 @@ type GateTriggeredPayload struct {
 	ContextSummary string   `json:"context_summary"`
 	Options        []string `json:"options,omitempty"`
 	BlockingAction string   `json:"blocking_action,omitempty"`
+}
+
+// TaskCompletedPayload is the payload for task.completed.
+type TaskCompletedPayload struct {
+	TaskID          string        `json:"task_id"`
+	AgentID         string        `json:"agent_id"`
+	Summary         string        `json:"summary"`
+	OutputArtifacts []ArtifactRef `json:"output_artifacts,omitempty"`
+}
+
+// TaskFailedPayload is the payload for task.failed.
+type TaskFailedPayload struct {
+	TaskID    string `json:"task_id"`
+	AgentID   string `json:"agent_id"`
+	ErrorCode string `json:"error_code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+}
+
+// GateResolvedPayload is the payload for gate.resolved.
+type GateResolvedPayload struct {
+	GateID               string `json:"gate_id"`
+	TaskID               string `json:"task_id"`
+	ResolvedBy           string `json:"resolved_by"`
+	Decision             string `json:"decision"`
+	OverrideInstructions string `json:"override_instructions,omitempty"`
+}
+
+// VerificationFailure captures one failed deterministic check.
+type VerificationFailure struct {
+	Check   string `json:"check"`
+	Details string `json:"details"`
+}
+
+// VerificationStartedPayload is the payload for verification.started.
+type VerificationStartedPayload struct {
+	TaskID   string   `json:"task_id"`
+	Verifier string   `json:"verifier"`
+	Checks   []string `json:"checks"`
+}
+
+// VerificationPassedPayload is the payload for verification.passed.
+type VerificationPassedPayload struct {
+	TaskID             string `json:"task_id"`
+	Verifier           string `json:"verifier"`
+	Summary            string `json:"summary"`
+	EvidenceArtifactID string `json:"evidence_artifact_id,omitempty"`
+}
+
+// VerificationFailedPayload is the payload for verification.failed.
+type VerificationFailedPayload struct {
+	TaskID        string                `json:"task_id"`
+	Verifier      string                `json:"verifier"`
+	Failures      []VerificationFailure `json:"failures"`
+	RetryEligible bool                  `json:"retry_eligible"`
+}
+
+// WakeupDispatchedPayload is the payload for wakeup.dispatched.
+type WakeupDispatchedPayload struct {
+	WakeupID        string `json:"wakeup_id"`
+	AgentID         string `json:"agent_id"`
+	TaskID          string `json:"task_id"`
+	Adapter         string `json:"adapter"`
+	Transport       string `json:"transport"`
+	BriefArtifactID string `json:"brief_artifact_id,omitempty"`
+}
+
+// WakeupAckedPayload is the payload for wakeup.acked.
+type WakeupAckedPayload struct {
+	WakeupID       string `json:"wakeup_id"`
+	AgentID        string `json:"agent_id"`
+	Accepted       bool   `json:"accepted"`
+	RunRef         string `json:"run_ref,omitempty"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
+}
+
+// WakeupFallbackPayload is the payload for wakeup.fallback_to_human.
+type WakeupFallbackPayload struct {
+	WakeupID            string `json:"wakeup_id"`
+	AgentID             string `json:"agent_id"`
+	TaskID              string `json:"task_id"`
+	Reason              string `json:"reason"`
+	NotificationChannel string `json:"notification_channel,omitempty"`
+}
+
+// TaskForkedPayload is the payload for task.forked (debate or time-travel replay).
+type TaskForkedPayload struct {
+	SourceTaskID  string   `json:"source_task_id"`
+	ForkedTaskIDs []string `json:"forked_task_ids"`
+	Mode          string   `json:"mode"` // debate | replay
+	FromSeq       int64    `json:"from_seq,omitempty"`
+	Agents        []string `json:"agents,omitempty"`
+}
+
+// TaskSpendPayload is the payload for task.spend_recorded.
+type TaskSpendPayload struct {
+	TaskID       string  `json:"task_id"`
+	AgentID      string  `json:"agent_id"`
+	CostUSD      float64 `json:"cost_usd"`
+	TotalCostUSD float64 `json:"total_cost_usd"`
 }
