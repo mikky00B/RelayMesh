@@ -24,7 +24,14 @@ RelayMesh solves this with:
 RelayMesh/
 ├── cmd/
 │   ├── relayd/                    # Local static binary (stdio/HTTP MCP, supervisor, worktrees, WS sync, embedded UI)
-│   └── relay-cloud/               # Cloud Hub binary (OAuth 2.1 MCP, A2A Gateway, Postgres sync, notifier, embedded UI)
+│   ├── relay-cloud/               # Cloud Hub binary (OAuth 2.1 MCP, A2A Gateway, Postgres sync, notifier, embedded UI)
+│   └── relay-conformance/         # Black-box conformance test runner for external stdio adapters
+├── sdks/
+│   ├── ts-adapter-sdk/            # Zero-dep TypeScript stdio JSON-RPC 2.0 SDK + echo example
+│   └── py-adapter-sdk/            # Zero-dep Python stdio JSON-RPC 2.0 SDK + echo example
+├── examples/
+│   └── recipes/                   # End-to-end local, hybrid, and debate/replay recipes
+├── packaging/                     # Homebrew, Scoop, and Winget release manifest templates
 ├── internal/
 │   ├── core/                      # EventEnvelope, HLC clock, Policy/Taint engine, Brief compiler
 │   ├── store/
@@ -35,6 +42,8 @@ RelayMesh/
 │   ├── a2a/                       # Linux Foundation A2A Gateway + outbound RemoteA2AAdapter (a2a-go/v2)
 │   ├── adapter/                   # AgentAdapter interface, Registry & stdio JSON-RPC 2.0 plugin loader
 │   ├── adapters/                  # Built-in drivers: antigravity, codex, zcode, muse, mcp-generic
+│   ├── conformance/               # Reusable 7-check adapter conformance test suite
+│   ├── scaffold/                  # `relayd adapter init` generator (ts|py|go)
 │   ├── supervisor/                # Goroutine DAG wake-up dispatcher & TTL lease reaper
 │   ├── worktree/                  # Isolated Git worktree sandbox manager & diff capture
 │   ├── verifier/                  # Deterministic check runner & test_report artifacts
@@ -57,6 +66,7 @@ RelayMesh/
 cd ui && npm ci && npm run build && cd ..
 go build -o bin/relayd ./cmd/relayd
 go build -o bin/relay-cloud ./cmd/relay-cloud
+go build -o bin/relay-conformance ./cmd/relay-conformance
 ```
 
 ### 2. Run Local Daemon + Embedded Mission Control UI
@@ -86,6 +96,8 @@ go build -o bin/relay-cloud ./cmd/relay-cloud
 
 ```bash
 ./bin/relayd adapter probe
+./bin/relayd adapter init my-agent --lang ts --out ./my-agent
+./bin/relay-conformance --cmd node --args ./my-agent/adapter.mjs
 ./bin/relayd gate list --workspace default --status open
 ./bin/relayd gate resolve <gate_id> --decision approve --note "reviewed diff"
 ./bin/relayd status --workspace default
@@ -120,13 +132,22 @@ docker compose up --build
 | `gate_escalate` | Pauses autonomy and opens a structured Human-on-the-Loop Gate |
 | `thread_post` | Posts a concise coordination note or pinned decision |
 
+## Documentation
+
+- [Architecture Guide](./docs/ARCHITECTURE.md)
+- [Security Model](./docs/SECURITY.md)
+- [Writing an Adapter](./docs/WRITING_AN_ADAPTER.md)
+- [Multi-Agent Recipes](./examples/recipes/README.md)
+- [Packaging Templates](./packaging/README.md)
+- [Contributing](./CONTRIBUTING.md)
+
 ## Roadmap
 
 - **Phase 0 (Done):** Go core, pure-Go SQLite WAL Blackboard, policy/taint engine, 10 MCP tools, `relayd` CLI.
 - **Phase 1 (Done):** Adapter Contract + stdio JSON-RPC protocol, wake-up supervisor, `git worktree` sandboxing, built-in push drivers (`antigravity`, `codex`, `zcode`, `muse`, `mcp-generic`), deterministic test verifier, `relayd gate` CLI.
 - **Phase 2 (Done):** `relay-cloud` hub, Postgres (`pgx/v5`), outbound Ed25519 WebSocket HLC sync (+ optional AES-256-GCM E2E), OAuth 2.1 Streamable HTTP MCP (`RFC 9728`/`8414`/`8707`), pull-only brief queue & Slack/Discord/Telegram/Webhook notifier, Docker Compose kit.
 - **Phase 3 (Done):** Embedded React + React Flow Mission Control UI (`//go:embed`), blind Debate & Replay fork modes, scoped HMAC task tokens, deterministic schema sanitizer, spend-cap gates, and Linux Foundation A2A Gateway (`a2a-go/v2`).
-- **Phase 4 (Next):** Polyglot TypeScript/Python adapter SDKs, adapter conformance test suite, GoReleaser binaries, and public `v0.1.0` launch docs.
+- **Phase 4 (Done):** Polyglot TypeScript/Python adapter SDKs, `relayd adapter init` generator, 7-check `relay-conformance` suite, GoReleaser cross-platform config, adapter CI template, and launch docs.
 
 ## License
 

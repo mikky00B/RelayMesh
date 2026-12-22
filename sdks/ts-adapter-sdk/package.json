@@ -1,0 +1,27 @@
+{
+  "name": "@relaymesh/adapter-sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript SDK for building RelayMesh stdio JSON-RPC 2.0 agent adapters.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "src", "examples", "README.md"],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "example": "node ./examples/echo-adapter.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}

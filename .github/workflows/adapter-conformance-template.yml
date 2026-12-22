@@ -1,0 +1,36 @@
+# Drop-in GitHub Action template for community RelayMesh adapters.
+# Copy to .github/workflows/conformance.yml in your adapter repository.
+name: RelayMesh Adapter Conformance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install relay-conformance
+        run: go install github.com/mikky00B/RelayMesh/cmd/relay-conformance@latest
+
+      - name: Run RelayMesh Conformance Suite
+        # Replace with your adapter command and entrypoint:
+        #   TypeScript/Node: relay-conformance --cmd node --args adapter.mjs
+        #   Python:          relay-conformance --cmd python --args adapter.py
+        #   Go binary:       relay-conformance --cmd ./my-adapter
+        run: relay-conformance --cmd node --args adapter.mjs

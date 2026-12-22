@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: mikky00B.RelayMesh
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: mikky00B
+PublisherUrl: https://github.com/mikky00B/RelayMesh
+PackageName: RelayMesh
+License: Apache-2.0
+LicenseUrl: https://github.com/mikky00B/RelayMesh/blob/main/LICENSE
+ShortDescription: Hybrid, mostly-autonomous multi-agent coordination platform (relayd, relay-cloud, relay-conformance).
+Tags:
+  - ai
+  - agents
+  - mcp
+  - a2a
+  - orchestration
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: relayd.exe
+        PortableCommandAlias: relayd
+      - RelativeFilePath: relay-cloud.exe
+        PortableCommandAlias: relay-cloud
+      - RelativeFilePath: relay-conformance.exe
+        PortableCommandAlias: relay-conformance
+    InstallerUrl: https://github.com/mikky00B/RelayMesh/releases/download/v0.1.0/relaymesh_0.1.0_windows_amd64.zip
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_CHECKSUMS_TXT
+  - Architecture: arm64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: relayd.exe
+        PortableCommandAlias: relayd
+      - RelativeFilePath: relay-cloud.exe
+        PortableCommandAlias: relay-cloud
+      - RelativeFilePath: relay-conformance.exe
+        PortableCommandAlias: relay-conformance
+    InstallerUrl: https://github.com/mikky00B/RelayMesh/releases/download/v0.1.0/relaymesh_0.1.0_windows_arm64.zip
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_CHECKSUMS_TXT
+ManifestType: singleton
+ManifestVersion: 1.6.0

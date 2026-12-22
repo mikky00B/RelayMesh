@@ -22,6 +22,13 @@ internal/webui/dist/*
 ui/node_modules/
 ui/dist/
 
+# Polyglot adapter SDK artifacts
+sdks/ts-adapter-sdk/node_modules/
+sdks/ts-adapter-sdk/dist/
+**/__pycache__/
+*.pyc
+*.egg-info/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

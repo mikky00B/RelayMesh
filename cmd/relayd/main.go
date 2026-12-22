@@ -20,6 +20,7 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/adapters"
 	"github.com/mikky00B/RelayMesh/internal/api"
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
+	"github.com/mikky00B/RelayMesh/internal/scaffold"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
 	"github.com/mikky00B/RelayMesh/internal/supervisor"
 	syncpkg "github.com/mikky00B/RelayMesh/internal/sync"
@@ -226,6 +227,39 @@ func main() {
 			return enc.Encode(reg.ProbeAll(cmd.Context()))
 		},
 	})
+	var initLang, initOut string
+	adapterInitCmd := &cobra.Command{
+		Use:   "init <name>",
+		Short: "Scaffold a new external stdio JSON-RPC 2.0 adapter (ts|py|go)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			name := args[0]
+			outDir := initOut
+			if outDir == "" {
+				outDir = name
+			}
+			files, err := scaffold.GenerateAdapter(outDir, name, initLang)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stdout, "Created %s adapter %q in %s:\n", initLang, name, outDir)
+			for _, f := range files {
+				fmt.Fprintf(os.Stdout, "  - %s\n", f)
+			}
+			switch initLang {
+			case "ts", "typescript", "js", "node":
+				fmt.Fprintf(os.Stdout, "Verify with:\n  relay-conformance --cmd node --args %s\n", filepath.Join(outDir, "adapter.mjs"))
+			case "py", "python":
+				fmt.Fprintf(os.Stdout, "Verify with:\n  relay-conformance --cmd python --args %s\n", filepath.Join(outDir, "adapter.py"))
+			case "go", "golang":
+				fmt.Fprintf(os.Stdout, "Verify with:\n  cd %s && go build -o adapter . && relay-conformance --cmd ./adapter\n", outDir)
+			}
+			return nil
+		},
+	}
+	adapterInitCmd.Flags().StringVar(&initLang, "lang", "ts", "Adapter language (ts|py|go)")
+	adapterInitCmd.Flags().StringVar(&initOut, "out", "", "Output directory (defaults to <name>)")
+	adapterCmd.AddCommand(adapterInitCmd)
 	root.AddCommand(adapterCmd)
 
 	gateCmd := &cobra.Command{

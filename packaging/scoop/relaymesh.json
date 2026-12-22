@@ -1,0 +1,35 @@
+{
+  "version": "0.1.0",
+  "description": "Hybrid, mostly-autonomous multi-agent coordination platform (relayd, relay-cloud, relay-conformance).",
+  "homepage": "https://github.com/mikky00B/RelayMesh",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/mikky00B/RelayMesh/releases/download/v0.1.0/relaymesh_0.1.0_windows_amd64.zip",
+      "hash": "REPLACE_WITH_SHA256_FROM_CHECKSUMS_TXT"
+    },
+    "arm64": {
+      "url": "https://github.com/mikky00B/RelayMesh/releases/download/v0.1.0/relaymesh_0.1.0_windows_arm64.zip",
+      "hash": "REPLACE_WITH_SHA256_FROM_CHECKSUMS_TXT"
+    }
+  },
+  "bin": [
+    "relayd.exe",
+    "relay-cloud.exe",
+    "relay-conformance.exe"
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/mikky00B/RelayMesh/releases/download/v$version/relaymesh_$version_windows_amd64.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/mikky00B/RelayMesh/releases/download/v$version/relaymesh_$version_windows_arm64.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/checksums.txt"
+    }
+  }
+}
