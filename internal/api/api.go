@@ -9,22 +9,49 @@ import (
 
 	"github.com/mikky00B/RelayMesh/internal/adapter"
 	"github.com/mikky00B/RelayMesh/internal/core"
+	"github.com/mikky00B/RelayMesh/internal/demo"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
 )
 
 // Handler exposes RelayMesh's Mission Control REST + SSE API under /api/v1/*.
 type Handler struct {
-	store *sqlite.Store
-	reg   *adapter.Registry
+	store   *sqlite.Store
+	reg     *adapter.Registry
+	cfg     Config
+	secret  []byte
+	limiter *loginLimiter
 }
 
-// New constructs a Mission Control API Handler.
+// New constructs a Mission Control API Handler with default local settings.
 func New(store *sqlite.Store, reg *adapter.Registry) *Handler {
-	return &Handler{store: store, reg: reg}
+	return NewWithConfig(store, reg, Config{Mode: "local", DemoWorkspace: "demo"})
+}
+
+// NewWithConfig constructs a Mission Control API Handler with optional operator authentication.
+func NewWithConfig(store *sqlite.Store, reg *adapter.Registry, cfg Config) *Handler {
+	if cfg.Mode == "" {
+		cfg.Mode = "local"
+	}
+	if cfg.DemoWorkspace == "" {
+		cfg.DemoWorkspace = "demo"
+	}
+	return &Handler{
+		store:   store,
+		reg:     reg,
+		cfg:     cfg,
+		secret:  deriveSecret(cfg),
+		limiter: newLoginLimiter(),
+	}
 }
 
 // Mount attaches all /api/v1/* endpoints onto mux.
 func (h *Handler) Mount(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/auth/status", h.handleAuthStatus)
+	mux.HandleFunc("POST /api/v1/auth/login", h.handleAuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", h.handleAuthLogout)
+	mux.HandleFunc("GET /api/v1/workspaces", h.handleWorkspaces)
+	mux.HandleFunc("POST /api/v1/demo/seed", h.handleSeedDemo)
+
 	mux.HandleFunc("GET /api/v1/overview", h.handleOverview)
 	mux.HandleFunc("GET /api/v1/events", h.handleEvents)
 	mux.HandleFunc("GET /api/v1/artifacts/{artifact_id}/versions", h.handleArtifactVersions)
@@ -35,7 +62,104 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/stream", h.handleStream)
 }
 
+func (h *Handler) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	user, authed := h.requestUser(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auth_enabled":   h.authEnabled(),
+		"authenticated":  authed,
+		"user":           user,
+		"mode":           h.cfg.Mode,
+		"demo_workspace": h.cfg.DemoWorkspace,
+	})
+}
+
+func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if !h.authEnabled() {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": "local"})
+		return
+	}
+	ip := clientIP(r)
+	if h.limiter.isBlocked(ip) {
+		writeErr(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if !h.checkPassword(req.Password) {
+		h.limiter.recordFailure(ip)
+		writeErr(w, http.StatusUnauthorized, "invalid operator password")
+		return
+	}
+	h.limiter.clear(ip)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    h.signSession("operator", sessionTTL),
+		Path:     "/",
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPS(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": "operator"})
+}
+
+func (h *Handler) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPS(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestUser(r); !ok {
+			writeJSON(w, http.StatusOK, map[string]any{"workspaces": []string{h.cfg.DemoWorkspace}})
+			return
+		}
+	}
+	ws, err := h.store.ListWorkspaces(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspaces": ws})
+}
+
+func (h *Handler) handleSeedDemo(w http.ResponseWriter, r *http.Request) {
+	if !h.allowWrite(w, r) {
+		return
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	ws := req.WorkspaceID
+	if ws == "" {
+		ws = h.cfg.DemoWorkspace
+	}
+	res, err := demo.Seed(r.Context(), h.store, ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
+	if !h.allowRead(w, r) {
+		return
+	}
 	ctx := r.Context()
 	ws := wsParam(r)
 	stats, _ := h.store.WorkspaceStats(ctx, ws)
@@ -67,6 +191,9 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if !h.allowRead(w, r) {
+		return
+	}
 	ws := wsParam(r)
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -82,6 +209,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleArtifactVersions(w http.ResponseWriter, r *http.Request) {
+	if !h.allowRead(w, r) {
+		return
+	}
 	ws := wsParam(r)
 	versions, err := h.store.ListArtifactVersions(r.Context(), ws, r.PathValue("artifact_id"))
 	if err != nil {
@@ -92,6 +222,9 @@ func (h *Handler) handleArtifactVersions(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) handleTaint(w http.ResponseWriter, r *http.Request) {
+	if !h.allowRead(w, r) {
+		return
+	}
 	edges, err := h.store.ListTaintLineage(r.Context(), wsParam(r))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -101,6 +234,9 @@ func (h *Handler) handleTaint(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	if !h.allowWrite(w, r) {
+		return
+	}
 	var req struct {
 		WorkspaceID    string   `json:"workspace_id"`
 		Title          string   `json:"title"`
@@ -146,6 +282,9 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleForkTask(w http.ResponseWriter, r *http.Request) {
+	if !h.allowWrite(w, r) {
+		return
+	}
 	var req struct {
 		WorkspaceID string   `json:"workspace_id"`
 		Mode        string   `json:"mode"` // debate | replay
@@ -170,6 +309,9 @@ func (h *Handler) handleForkTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleResolveGate(w http.ResponseWriter, r *http.Request) {
+	if !h.allowWrite(w, r) {
+		return
+	}
 	var req struct {
 		WorkspaceID string `json:"workspace_id"`
 		Decision    string `json:"decision"`
@@ -194,6 +336,9 @@ func (h *Handler) handleResolveGate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {
+	if !h.allowRead(w, r) {
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported")

@@ -2259,3 +2259,23 @@ func (s *Store) ListTaintLineage(ctx context.Context, workspaceID string) ([]Tai
 	}
 	return out, rows.Err()
 }
+
+// ListWorkspaces returns sorted distinct workspace IDs recorded in events,
+// always including "default".
+func (s *Store) ListWorkspaces(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT workspace_id FROM events ORDER BY workspace_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{"default": true}
+	out := []string{"default"}
+	for rows.Next() {
+		var ws string
+		if err := rows.Scan(&ws); err == nil && ws != "" && !seen[ws] {
+			seen[ws] = true
+			out = append(out, ws)
+		}
+	}
+	return out, rows.Err()
+}

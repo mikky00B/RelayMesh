@@ -22,6 +22,7 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/api"
 	"github.com/mikky00B/RelayMesh/internal/cloudmcp"
 	"github.com/mikky00B/RelayMesh/internal/core"
+	"github.com/mikky00B/RelayMesh/internal/demo"
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
 	"github.com/mikky00B/RelayMesh/internal/notify"
 	"github.com/mikky00B/RelayMesh/internal/store/postgres"
@@ -45,8 +46,8 @@ func main() {
 		Short: "RelayMesh Cloud Hub — OAuth 2.1 remote MCP, WebSocket HLC sync relay, brief queue & notifier",
 	}
 
-	var addr, publicURL, dbPath, databaseURL, apiKey, devicePubkeysRaw string
-	var allowDevSync bool
+	var addr, publicURL, dbPath, databaseURL, apiKey, uiPassword, devicePubkeysRaw string
+	var allowDevSync, seedDemo bool
 
 	serveCmd := &cobra.Command{
 		Use:   "serve",
@@ -60,6 +61,17 @@ func main() {
 			}
 			if apiKey == "" {
 				apiKey = os.Getenv("RELAYCLOUD_API_KEY")
+			}
+			if uiPassword == "" {
+				uiPassword = os.Getenv("RELAYCLOUD_UI_PASSWORD")
+			}
+			if uiPassword == "" {
+				uiPassword = apiKey
+			}
+			if !seedDemo {
+				if v := os.Getenv("RELAYCLOUD_SEED_DEMO"); v == "true" || v == "1" {
+					seedDemo = true
+				}
 			}
 			if devicePubkeysRaw == "" {
 				devicePubkeysRaw = os.Getenv("RELAYCLOUD_DEVICE_PUBKEYS")
@@ -156,6 +168,15 @@ func main() {
 				},
 			})
 
+			if seedDemo && uiStore != nil {
+				res, err := demo.Seed(ctx, uiStore, "demo")
+				if err != nil {
+					slog.Warn("failed to seed demo workspace", "err", err)
+				} else {
+					slog.Info("demo workspace ready", "workspace", res.WorkspaceID, "already_seeded", res.AlreadySeeded, "events", res.EventCount)
+				}
+			}
+
 			mux := http.NewServeMux()
 			oauth := cloudmcp.NewOAuthServer(cloudmcp.OAuthConfig{
 				IssuerURL:    publicURL,
@@ -165,7 +186,11 @@ func main() {
 			})
 			oauth.Mount(mux, mcpHandler)
 			mux.Handle("/sync/ws", hub)
-			api.New(uiStore, adapters.DefaultRegistry()).Mount(mux)
+			api.NewWithConfig(uiStore, adapters.DefaultRegistry(), api.Config{
+				AuthPassword:  uiPassword,
+				Mode:          "cloud",
+				DemoWorkspace: "demo",
+			}).Mount(mux)
 			a2a.NewGateway(uiStore, publicURL, "default").Mount(mux)
 			mux.Handle("/", webui.Handler())
 
@@ -266,6 +291,8 @@ func main() {
 	serveCmd.Flags().StringVar(&dbPath, "db", "./relay-cloud.db", "SQLite path (dev fallback & MCP mirror)")
 	serveCmd.Flags().StringVar(&databaseURL, "database-url", "", "PostgreSQL connection URL (or DATABASE_URL env)")
 	serveCmd.Flags().StringVar(&apiKey, "api-key", "", "Bearer API key for /v1/* endpoints (or RELAYCLOUD_API_KEY env)")
+	serveCmd.Flags().StringVar(&uiPassword, "ui-password", "", "Operator password for Mission Control UI (or RELAYCLOUD_UI_PASSWORD env; defaults to api-key)")
+	serveCmd.Flags().BoolVar(&seedDemo, "seed-demo", false, "Idempotently seed the public read-only 'demo' workspace on startup (or RELAYCLOUD_SEED_DEMO=true)")
 	serveCmd.Flags().StringVar(&devicePubkeysRaw, "device-pubkeys", "", "Comma-separated deviceID=base64Ed25519PubKey entries")
 	serveCmd.Flags().BoolVar(&allowDevSync, "allow-dev-sync", false, "Allow unverified /sync/ws connections (local dev only)")
 	root.AddCommand(serveCmd)

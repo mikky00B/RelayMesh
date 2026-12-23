@@ -1,46 +1,50 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Eye,
   FileDiff,
   GitBranch,
   History,
+  LogOut,
   Plus,
   RefreshCw,
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { createTask, fetchOverview, forkTask, resolveGate } from './api';
+import {
+  ApiError,
+  createTask,
+  fetchAuthStatus,
+  fetchOverview,
+  fetchWorkspaces,
+  forkTask,
+  logoutOperator,
+  resolveGate,
+  seedDemoWorkspace,
+} from './api';
 import { ArtifactDiff } from './components/ArtifactDiff';
 import { EventTimeline } from './components/EventTimeline';
 import { GateInbox } from './components/GateInbox';
+import { LandingPage } from './components/LandingPage';
+import { LoginView } from './components/LoginView';
 import { TaskDAG } from './components/TaskDAG';
-import type { OverviewResponse } from './types';
+import type { AuthStatus, OverviewResponse } from './types';
 
 type TabKey = 'dag' | 'gates' | 'artifacts' | 'timeline';
 
 const TAB_ORDER: TabKey[] = ['dag', 'gates', 'artifacts', 'timeline'];
 
+function normalizeRoute(pathname: string): '/' | '/demo' | '/app' {
+  if (pathname.startsWith('/demo')) return '/demo';
+  if (pathname.startsWith('/app')) return '/app';
+  return '/';
+}
+
 function RelayMeshMark() {
   return (
-    <svg
-      width="20"
-      height="20"
-      viewBox="0 0 20 20"
-      fill="none"
-      aria-hidden="true"
-      className="shrink-0"
-    >
-      <path
-        d="M4 10L10 4L16 10L10 16L4 10Z"
-        stroke="#52525b"
-        strokeWidth="1.5"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M10 4V16M4 10H16"
-        stroke="#3f3f46"
-        strokeWidth="1.25"
-      />
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true" className="shrink-0">
+      <path d="M4 10L10 4L16 10L10 16L4 10Z" stroke="#52525b" strokeWidth="1.5" strokeLinejoin="round" />
+      <path d="M10 4V16M4 10H16" stroke="#3f3f46" strokeWidth="1.25" />
       <circle cx="10" cy="4" r="2" fill="#fafafa" />
       <circle cx="16" cy="10" r="2" fill="#10b981" />
       <circle cx="10" cy="16" r="2" fill="#a1a1aa" />
@@ -50,7 +54,14 @@ function RelayMeshMark() {
 }
 
 export default function App() {
-  const [workspace] = useState('default');
+  const [route, setRoute] = useState<'/' | '/demo' | '/app'>(() => normalizeRoute(window.location.pathname));
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authLoaded, setAuthLoaded] = useState(false);
+
+  const [workspaces, setWorkspaces] = useState<string[]>(['default']);
+  const [workspace, setWorkspace] = useState<string>(() =>
+    normalizeRoute(window.location.pathname) === '/demo' ? 'demo' : 'default'
+  );
   const [tab, setTab] = useState<TabKey>('dag');
   const [data, setData] = useState<OverviewResponse | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
@@ -67,28 +78,95 @@ export default function App() {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const toastTimer = useRef<number | null>(null);
 
+  const navigate = useCallback((to: string) => {
+    const next = normalizeRoute(to);
+    if (window.location.pathname !== next) {
+      window.history.pushState({}, '', next);
+    }
+    setRoute(next);
+    setError('');
+    if (next === '/demo') {
+      setWorkspace('demo');
+      setTab('dag');
+    } else if (next === '/app') {
+      setWorkspace((prev) => (prev === 'demo' ? 'default' : prev));
+    }
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => {
+      const next = normalizeRoute(window.location.pathname);
+      setRoute(next);
+      if (next === '/demo') setWorkspace('demo');
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const st = await fetchAuthStatus();
+      setAuthStatus(st);
+      if (!st.auth_enabled || st.authenticated) {
+        const ws = await fetchWorkspaces();
+        setWorkspaces(ws);
+      }
+    } catch {
+      setAuthStatus({
+        auth_enabled: false,
+        authenticated: true,
+        user: 'local',
+        mode: 'local',
+        demo_workspace: 'demo',
+      });
+    } finally {
+      setAuthLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuth();
+  }, [refreshAuth]);
+
+  const demoWorkspace = authStatus?.demo_workspace || 'demo';
+  const isUnauthLocked = Boolean(authStatus?.auth_enabled && !authStatus.authenticated);
+  const isReadOnlyDemo = route === '/demo' && isUnauthLocked;
+  const activeWorkspace = isReadOnlyDemo ? demoWorkspace : workspace;
+  const needsLogin = route === '/app' && isUnauthLocked;
+  const shouldLoadDashboard = authLoaded && (route === '/demo' || (route === '/app' && !needsLogin));
+
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(''), 3400);
   }, []);
 
-  const load = useCallback(async (showSpinner = false) => {
-    if (showSpinner) setRefreshing(true);
-    try {
-      const ov = await fetchOverview(workspace);
-      setData(ov);
-      setError('');
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load workspace overview');
-    } finally {
-      if (showSpinner) setRefreshing(false);
-    }
-  }, [workspace]);
+  const load = useCallback(
+    async (showSpinner = false) => {
+      if (!shouldLoadDashboard) return;
+      if (showSpinner) setRefreshing(true);
+      try {
+        const ov = await fetchOverview(activeWorkspace);
+        setData(ov);
+        setError('');
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) {
+          void refreshAuth();
+          return;
+        }
+        setError(e instanceof Error ? e.message : 'Failed to load workspace overview');
+      } finally {
+        if (showSpinner) setRefreshing(false);
+      }
+    },
+    [activeWorkspace, shouldLoadDashboard, refreshAuth]
+  );
 
   useEffect(() => {
+    if (!shouldLoadDashboard) return;
     void load();
-    const es = new EventSource(`/api/v1/stream?workspace=${encodeURIComponent(workspace)}`);
+    const es = new EventSource(`/api/v1/stream?workspace=${encodeURIComponent(activeWorkspace)}`);
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
     es.addEventListener('relaymesh', () => {
@@ -96,12 +174,14 @@ export default function App() {
     });
     return () => {
       es.close();
+      setSseConnected(false);
       if (toastTimer.current) window.clearTimeout(toastTimer.current);
     };
-  }, [workspace, load]);
+  }, [activeWorkspace, shouldLoadDashboard, load]);
 
   // Keyboard shortcuts 1–4 for view switching
   useEffect(() => {
+    if (!shouldLoadDashboard) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
       if (
@@ -121,9 +201,10 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [shouldLoadDashboard]);
 
   const openNewTaskModal = () => {
+    if (isReadOnlyDemo) return;
     dialogRef.current?.showModal();
   };
 
@@ -132,9 +213,7 @@ export default function App() {
   };
 
   const handleDialogBackdropClick = (e: React.MouseEvent<HTMLDialogElement>) => {
-    if (e.target === dialogRef.current) {
-      closeNewTaskModal();
-    }
+    if (e.target === dialogRef.current) closeNewTaskModal();
   };
 
   const handleCreateTask = async (e: React.FormEvent) => {
@@ -144,7 +223,7 @@ export default function App() {
     try {
       const parsedCost = Number(maxCost);
       await createTask({
-        workspace_id: workspace,
+        workspace_id: activeWorkspace,
         title: title.trim(),
         goal: goal.trim(),
         preferred_agent: preferredAgent,
@@ -162,11 +241,28 @@ export default function App() {
     }
   };
 
+  const handleSeedDemo = useCallback(async () => {
+    try {
+      const res = await seedDemoWorkspace(activeWorkspace);
+      notify(
+        res.already_seeded
+          ? `Workspace "${activeWorkspace}" already has ${res.event_count} events`
+          : `Seeded sample workflow (${res.event_count} events)`
+      );
+      await load();
+      const ws = await fetchWorkspaces();
+      setWorkspaces(ws);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to seed sample workflow');
+    }
+  }, [activeWorkspace, notify, load]);
+
   const handleForkDebate = useCallback(
     async (taskId: string) => {
+      if (isReadOnlyDemo) return;
       try {
         const res = await forkTask(taskId, {
-          workspace_id: workspace,
+          workspace_id: activeWorkspace,
           mode: 'debate',
           agents: ['codex', 'zcode', 'muse'],
         });
@@ -176,13 +272,14 @@ export default function App() {
         setError(err instanceof Error ? err.message : 'Failed to fork debate');
       }
     },
-    [workspace, notify, load]
+    [activeWorkspace, isReadOnlyDemo, notify, load]
   );
 
   const handleReplay = useCallback(
     async (taskId: string, fromSeq: number) => {
+      if (isReadOnlyDemo) return;
       try {
-        await forkTask(taskId, { workspace_id: workspace, mode: 'replay', from_seq: fromSeq });
+        await forkTask(taskId, { workspace_id: activeWorkspace, mode: 'replay', from_seq: fromSeq });
         notify(`Forked replay branch from seq #${fromSeq}`);
         setTab('dag');
         await load();
@@ -190,7 +287,7 @@ export default function App() {
         setError(err instanceof Error ? err.message : 'Failed to fork replay');
       }
     },
-    [workspace, notify, load]
+    [activeWorkspace, isReadOnlyDemo, notify, load]
   );
 
   const handleResolveGate = useCallback(
@@ -199,36 +296,71 @@ export default function App() {
       decision: 'approve' | 'reject' | 'edit_and_resume' | 'abort',
       note: string
     ) => {
+      if (isReadOnlyDemo) return;
       try {
-        await resolveGate(gateId, { workspace_id: workspace, decision, note });
+        await resolveGate(gateId, { workspace_id: activeWorkspace, decision, note });
         notify(`Gate ${gateId} resolved (${decision})`);
         await load();
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to resolve gate');
       }
     },
-    [workspace, notify, load]
+    [activeWorkspace, isReadOnlyDemo, notify, load]
   );
+
+  const handleLogout = async () => {
+    try {
+      await logoutOperator();
+      await refreshAuth();
+      navigate('/');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to sign out');
+    }
+  };
 
   const totalSpend = useMemo(
     () => (data?.tasks ?? []).reduce((sum, t) => sum + (t.cost_usd || 0), 0),
     [data?.tasks]
   );
 
+  if (route === '/') {
+    return <LandingPage onNavigate={navigate} authStatus={authStatus} />;
+  }
+
+  if (!authLoaded) {
+    return (
+      <div className="min-h-screen bg-[#09090b] text-zinc-400 flex items-center justify-center text-xs">
+        Loading RelayMesh…
+      </div>
+    );
+  }
+
+  if (needsLogin) {
+    return (
+      <LoginView
+        mode={authStatus?.mode ?? 'cloud'}
+        onNavigate={navigate}
+        onSuccess={() => {
+          void refreshAuth();
+          setWorkspace('default');
+        }}
+      />
+    );
+  }
+
   const openGateCount = data?.open_gates.length ?? 0;
 
-  const tabs: { key: TabKey; label: string; shortcut: string; icon: React.ReactNode; badge?: number; alert?: boolean }[] = [
-    { key: 'dag', label: 'Task DAG', shortcut: '1', icon: <GitBranch className="h-3.5 w-3.5" />, badge: data?.tasks.length },
+  const tabs: { key: TabKey; label: string; icon: React.ReactNode; badge?: number; alert?: boolean }[] = [
+    { key: 'dag', label: 'Task DAG', icon: <GitBranch className="h-3.5 w-3.5" />, badge: data?.tasks.length },
     {
       key: 'gates',
       label: 'Gate Inbox',
-      shortcut: '2',
       icon: <ShieldAlert className="h-3.5 w-3.5" />,
       badge: openGateCount,
       alert: openGateCount > 0,
     },
-    { key: 'artifacts', label: 'Artifact Diffs', shortcut: '3', icon: <FileDiff className="h-3.5 w-3.5" />, badge: data?.artifacts.length },
-    { key: 'timeline', label: 'Time-Travel Replay', shortcut: '4', icon: <History className="h-3.5 w-3.5" />, badge: data?.events.length },
+    { key: 'artifacts', label: 'Artifact Diffs', icon: <FileDiff className="h-3.5 w-3.5" />, badge: data?.artifacts.length },
+    { key: 'timeline', label: 'Time-Travel Replay', icon: <History className="h-3.5 w-3.5" />, badge: data?.events.length },
   ];
 
   const metrics = [
@@ -246,20 +378,52 @@ export default function App() {
       <header className="sticky top-0 z-20 h-14 border-b border-zinc-800/90 bg-[#09090b]/95 backdrop-blur-sm">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-full flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            <RelayMeshMark />
-            <span className="text-sm font-semibold tracking-tight text-zinc-50 whitespace-nowrap">
-              RelayMesh
-            </span>
+            <a
+              href="/"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate('/');
+              }}
+              className="inline-flex items-center gap-2.5 text-sm font-semibold tracking-tight text-zinc-50 whitespace-nowrap"
+            >
+              <RelayMeshMark />
+              <span>RelayMesh</span>
+            </a>
             <span className="hidden sm:inline text-zinc-700" aria-hidden="true">/</span>
-            <span className="hidden sm:inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-[#111114] px-2 py-0.5 text-xs text-zinc-300">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  sseConnected ? 'bg-emerald-500 rm-live-dot' : 'bg-zinc-500'
-                }`}
-              />
-              <span className="font-mono text-[11px]">{workspace}</span>
-              <span className="text-zinc-500 text-[11px]">{sseConnected ? 'live' : 'syncing'}</span>
-            </span>
+
+            {!isReadOnlyDemo && workspaces.length > 0 ? (
+              <div className="hidden sm:inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-[#111114] px-2 py-0.5 text-xs text-zinc-300">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    sseConnected ? 'bg-emerald-500 rm-live-dot' : 'bg-zinc-500'
+                  }`}
+                />
+                <label htmlFor="ws-select" className="sr-only">Workspace</label>
+                <select
+                  id="ws-select"
+                  value={activeWorkspace}
+                  onChange={(e) => setWorkspace(e.target.value)}
+                  className="bg-transparent font-mono text-[11px] text-zinc-200 focus:outline-none cursor-pointer"
+                >
+                  {Array.from(new Set([activeWorkspace, ...workspaces])).map((ws) => (
+                    <option key={ws} value={ws} className="bg-[#111114] text-zinc-100">
+                      {ws}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-zinc-500 text-[11px]">{sseConnected ? 'live' : 'syncing'}</span>
+              </div>
+            ) : (
+              <span className="hidden sm:inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-[#111114] px-2 py-0.5 text-xs text-zinc-300">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    sseConnected ? 'bg-emerald-500 rm-live-dot' : 'bg-zinc-500'
+                  }`}
+                />
+                <span className="font-mono text-[11px]">{activeWorkspace}</span>
+                <span className="text-zinc-500 text-[11px]">demo</span>
+              </span>
+            )}
           </div>
 
           {/* Agent Fleet strip */}
@@ -286,14 +450,24 @@ export default function App() {
           )}
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={openNewTaskModal}
-              className="rm-btn inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5 stroke-[2.25]" />
-              <span>New Task</span>
-            </button>
+            {isReadOnlyDemo ? (
+              <button
+                type="button"
+                onClick={() => navigate('/app')}
+                className="rm-btn inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+              >
+                <span>Sign In</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={openNewTaskModal}
+                className="rm-btn inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5 stroke-[2.25]" />
+                <span>New Task</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void load(true)}
@@ -303,9 +477,40 @@ export default function App() {
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             </button>
+            {authStatus?.auth_enabled && authStatus.authenticated && (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                aria-label="Sign out"
+                title="Sign out"
+                className="rm-btn rounded-lg border border-zinc-800 bg-[#111114] p-2 text-zinc-400 hover:bg-[#18181b] hover:text-zinc-100 cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </header>
+
+      {isReadOnlyDemo && (
+        <div className="border-b border-zinc-800 bg-[#111114]">
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="inline-flex items-center gap-2 text-zinc-300">
+              <Eye className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+              <span>
+                <strong className="text-zinc-100">Read-Only Live Demo</strong> — real event-sourced workspace served by RelayMesh. Sign in to create tasks, fork debates, or resolve gates.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/app')}
+              className="font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
+            >
+              Operator Sign In →
+            </button>
+          </div>
+        </div>
+      )}
 
       <main className="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-5">
         {error && (
@@ -404,6 +609,8 @@ export default function App() {
               onForkDebate={handleForkDebate}
               onNewTask={openNewTaskModal}
               onOpenGates={() => setTab('gates')}
+              onSeedDemo={isReadOnlyDemo ? undefined : () => void handleSeedDemo()}
+              readOnly={isReadOnlyDemo}
             />
           )}
           {tab === 'gates' && (
@@ -411,18 +618,19 @@ export default function App() {
               openGates={data?.open_gates ?? []}
               resolvedGates={data?.resolved_gates ?? []}
               onResolve={handleResolveGate}
+              readOnly={isReadOnlyDemo}
             />
           )}
           {tab === 'artifacts' && (
-            <ArtifactDiff workspace={workspace} artifacts={data?.artifacts ?? []} />
+            <ArtifactDiff workspace={activeWorkspace} artifacts={data?.artifacts ?? []} />
           )}
           {tab === 'timeline' && (
-            <EventTimeline events={data?.events ?? []} onReplay={handleReplay} />
+            <EventTimeline events={data?.events ?? []} onReplay={handleReplay} readOnly={isReadOnlyDemo} />
           )}
         </section>
       </main>
 
-      {/* Native <dialog> for New Task (no layout shift, Escape + backdrop light-dismiss) */}
+      {/* Native <dialog> for New Task */}
       <dialog
         ref={dialogRef}
         onClick={handleDialogBackdropClick}
@@ -436,7 +644,7 @@ export default function App() {
                 Create Task on Blackboard
               </h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Dispatches a queued DAG node into workspace <code className="text-zinc-200">{workspace}</code>
+                Dispatches a queued DAG node into workspace <code className="text-zinc-200">{activeWorkspace}</code>
               </p>
             </div>
             <button

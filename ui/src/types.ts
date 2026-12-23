@@ -106,3 +106,11 @@ export interface OverviewResponse {
   adapters: AdapterManifest[];
   events: EventEnvelope[];
 }
+
+export interface AuthStatus {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  user: string;
+  mode: 'local' | 'cloud';
+  demo_workspace: string;
+}

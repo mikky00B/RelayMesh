@@ -19,6 +19,7 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/a2a"
 	"github.com/mikky00B/RelayMesh/internal/adapters"
 	"github.com/mikky00B/RelayMesh/internal/api"
+	"github.com/mikky00B/RelayMesh/internal/demo"
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
 	"github.com/mikky00B/RelayMesh/internal/scaffold"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
@@ -67,6 +68,8 @@ func main() {
 
 	var addr string
 	var supervise bool
+	var seedDemo bool
+	var uiPassword string
 	var repoRoot string
 	var serveWorkspace string
 	var cloudURL string
@@ -88,10 +91,25 @@ func main() {
 				return mcpSrv
 			}, &mcp.StreamableHTTPOptions{Stateless: true})
 
+			if uiPassword == "" {
+				uiPassword = os.Getenv("RELAYD_UI_PASSWORD")
+			}
+			if seedDemo {
+				if res, err := demo.Seed(cmd.Context(), store, "demo"); err != nil {
+					slog.Warn("failed to seed demo workspace", "err", err)
+				} else {
+					slog.Info("demo workspace ready", "workspace", res.WorkspaceID, "already_seeded", res.AlreadySeeded, "events", res.EventCount)
+				}
+			}
+
 			reg := adapters.DefaultRegistry()
 			mux := http.NewServeMux()
 			mux.Handle("/mcp", mcpHandler)
-			api.New(store, reg).Mount(mux)
+			api.NewWithConfig(store, reg, api.Config{
+				AuthPassword:  uiPassword,
+				Mode:          "local",
+				DemoWorkspace: "demo",
+			}).Mount(mux)
 			a2a.NewGateway(store, "http://"+addr, serveWorkspace).Mount(mux)
 			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 				ws := r.URL.Query().Get("workspace")
@@ -170,6 +188,8 @@ func main() {
 	}
 	serveCmd.Flags().StringVar(&addr, "addr", "127.0.0.1:4310", "Listen address for HTTP MCP server")
 	serveCmd.Flags().BoolVar(&supervise, "supervise", false, "Enable background wake-up supervisor and TTL lease reaper")
+	serveCmd.Flags().BoolVar(&seedDemo, "seed-demo", false, "Idempotently seed the 'demo' workspace on startup")
+	serveCmd.Flags().StringVar(&uiPassword, "ui-password", "", "Optional operator password for Mission Control UI (or RELAYD_UI_PASSWORD env)")
 	serveCmd.Flags().StringVar(&repoRoot, "repo", "", "Git repository root for isolated worktree sandboxes")
 	serveCmd.Flags().StringVar(&serveWorkspace, "workspace", "default", "Workspace ID for supervisor/sync")
 	serveCmd.Flags().StringVar(&cloudURL, "cloud-url", "", "Outbound relay-cloud WebSocket URL (e.g. wss://hub.example.com/sync/ws)")

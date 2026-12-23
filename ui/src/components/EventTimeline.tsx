@@ -12,6 +12,7 @@ import type { EventEnvelope } from '../types';
 
 interface Props {
   events: EventEnvelope[];
+  readOnly?: boolean;
   onReplay: (taskId: string, fromSeq: number) => void;
 }
 
@@ -25,7 +26,7 @@ const FILTERS: { key: FamilyFilter; label: string }[] = [
   { key: 'gate', label: 'Gates' },
 ];
 
-export function EventTimeline({ events, onReplay }: Props) {
+export function EventTimeline({ events, readOnly, onReplay }: Props) {
   const [filter, setFilter] = useState<FamilyFilter>('all');
   const [cursorIdx, setCursorIdx] = useState<number>(Math.max(0, events.length - 1));
   const [playing, setPlaying] = useState(false);
@@ -140,8 +141,10 @@ export function EventTimeline({ events, onReplay }: Props) {
           {active?.task_id && (
             <button
               type="button"
+              disabled={Boolean(readOnly)}
+              title={readOnly ? 'Read-only demo — sign in to fork replay branches' : undefined}
               onClick={() => onReplay(active.task_id!, active.seq)}
-              className="rm-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#18181b] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-[#222226] cursor-pointer"
+              className="rm-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#18181b] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-[#222226] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               <RotateCcw className="h-3.5 w-3.5 text-zinc-400" /> Fork & Replay From #{active.seq}
             </button>

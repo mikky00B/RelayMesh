@@ -5,6 +5,7 @@ import type { GateSummary } from '../types';
 interface Props {
   openGates: GateSummary[];
   resolvedGates: GateSummary[];
+  readOnly?: boolean;
   onResolve: (
     gateId: string,
     decision: 'approve' | 'reject' | 'edit_and_resume' | 'abort',
@@ -23,7 +24,7 @@ const REASON_LABELS: Record<string, string> = {
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
-export function GateInbox({ openGates, resolvedGates, onResolve }: Props) {
+export function GateInbox({ openGates, resolvedGates, readOnly, onResolve }: Props) {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -71,7 +72,8 @@ export function GateInbox({ openGates, resolvedGates, onResolve }: Props) {
           <div className="grid gap-3.5">
             {openGates.map((g) => {
               const sourceIds = Array.from(new Set(g.summary.match(UUID_RE) ?? []));
-              const isBusy = busyId === g.gate_id;
+              const isBusy = busyId === g.gate_id || Boolean(readOnly);
+              const roTitle = readOnly ? 'Read-only demo — sign in to resolve gates' : undefined;
               return (
                 <article
                   key={g.gate_id}
@@ -123,10 +125,11 @@ export function GateInbox({ openGates, resolvedGates, onResolve }: Props) {
                     <input
                       id={`note-${g.gate_id}`}
                       type="text"
+                      disabled={Boolean(readOnly)}
                       value={notes[g.gate_id] ?? ''}
                       onChange={(e) => setNotes((prev) => ({ ...prev, [g.gate_id]: e.target.value }))}
-                      placeholder="Optional review rationale or override instructions…"
-                      className="w-full rounded-lg border border-zinc-800 bg-[#09090b] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                      placeholder={readOnly ? 'Read-only demo — sign in to add rationale and resolve' : 'Optional review rationale or override instructions…'}
+                      className="w-full rounded-lg border border-zinc-800 bg-[#09090b] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 disabled:opacity-60"
                     />
                   </div>
 
@@ -134,35 +137,42 @@ export function GateInbox({ openGates, resolvedGates, onResolve }: Props) {
                     <button
                       type="button"
                       disabled={isBusy}
+                      title={roTitle}
                       onClick={() => void handleAction(g.gate_id, 'approve')}
-                      className="rm-btn inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                      className="rm-btn inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" /> Approve
                     </button>
                     <button
                       type="button"
                       disabled={isBusy}
+                      title={roTitle}
                       onClick={() => void handleAction(g.gate_id, 'edit_and_resume')}
-                      className="rm-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#18181b] px-3.5 py-1.5 text-xs font-medium text-zinc-100 hover:bg-[#222226] disabled:opacity-50 cursor-pointer"
+                      className="rm-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#18181b] px-3.5 py-1.5 text-xs font-medium text-zinc-100 hover:bg-[#222226] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <PauseCircle className="h-3.5 w-3.5 text-zinc-400" /> Edit & Resume
                     </button>
                     <button
                       type="button"
                       disabled={isBusy}
+                      title={roTitle}
                       onClick={() => void handleAction(g.gate_id, 'reject')}
-                      className="rm-btn inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-50 cursor-pointer"
+                      className="rm-btn inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <XCircle className="h-3.5 w-3.5" /> Reject
                     </button>
                     <button
                       type="button"
                       disabled={isBusy}
+                      title={roTitle}
                       onClick={() => void handleAction(g.gate_id, 'abort')}
-                      className="rm-btn rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-400 hover:bg-[#18181b] hover:text-zinc-200 disabled:opacity-50 cursor-pointer"
+                      className="rm-btn rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-400 hover:bg-[#18181b] hover:text-zinc-200 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       Abort
                     </button>
+                    {readOnly && (
+                      <span className="ml-auto text-[11px] text-zinc-500">Sign in to resolve gates</span>
+                    )}
                   </div>
                 </article>
               );

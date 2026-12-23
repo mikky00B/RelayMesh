@@ -72,3 +72,89 @@ func TestMissionControlRESTWorkflow(t *testing.T) {
 		t.Fatalf("unexpected overview: tasks=%d resolved_gates=%d", len(ov.Tasks), len(ov.ResolvedGates))
 	}
 }
+
+func TestAuthLoginSessionAndDemoReadOnlyIsolation(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "auth.db"), "auth-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mux := http.NewServeMux()
+	NewWithConfig(store, adapters.DefaultRegistry(), Config{
+		AuthPassword:  "s3cr3t-operator",
+		Mode:          "cloud",
+		DemoWorkspace: "demo",
+	}).Mount(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Unauthenticated private read -> 401
+	res, err := http.Get(srv.URL + "/api/v1/overview?workspace=default")
+	if err != nil || res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth private overview, got %d (err=%v)", res.StatusCode, err)
+	}
+	res.Body.Close()
+
+	// Unauthenticated write -> 401 (even targeting demo workspace)
+	wres, err := http.Post(srv.URL+"/api/v1/tasks", "application/json", bytes.NewBufferString(`{"workspace_id":"demo","title":"Nope","goal":"Blocked"}`))
+	if err != nil || wres.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth task write, got %d (err=%v)", wres.StatusCode, err)
+	}
+	wres.Body.Close()
+
+	// Unauthenticated public demo read -> 200
+	dres, err := http.Get(srv.URL + "/api/v1/overview?workspace=demo")
+	if err != nil || dres.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for public demo read, got %d (err=%v)", dres.StatusCode, err)
+	}
+	dres.Body.Close()
+
+	// Bad password -> 401
+	bres, err := http.Post(srv.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"password":"wrong"}`))
+	if err != nil || bres.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad password, got %d (err=%v)", bres.StatusCode, err)
+	}
+	bres.Body.Close()
+
+	// Valid login -> sets HttpOnly session cookie
+	lres, err := http.Post(srv.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"password":"s3cr3t-operator"}`))
+	if err != nil || lres.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid login, got %d (err=%v)", lres.StatusCode, err)
+	}
+	cookies := lres.Cookies()
+	lres.Body.Close()
+	if len(cookies) == 0 || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly session cookie, got %+v", cookies)
+	}
+
+	// Authenticated private read -> 200
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/overview?workspace=default", nil)
+	req.AddCookie(cookies[0])
+	ares, err := http.DefaultClient.Do(req)
+	if err != nil || ares.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for auth private overview, got %d (err=%v)", ares.StatusCode, err)
+	}
+	ares.Body.Close()
+
+	// Authenticated write -> 201
+	wreq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/tasks", bytes.NewBufferString(`{"title":"Authed","goal":"Works"}`))
+	wreq.Header.Set("Content-Type", "application/json")
+	wreq.AddCookie(cookies[0])
+	wares, err := http.DefaultClient.Do(wreq)
+	if err != nil || wares.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for auth task write, got %d (err=%v)", wares.StatusCode, err)
+	}
+	wares.Body.Close()
+
+	// Logout clears cookie
+	outRes, err := http.Post(srv.URL+"/api/v1/auth/logout", "application/json", nil)
+	if err != nil || outRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for logout, got %d (err=%v)", outRes.StatusCode, err)
+	}
+	outCookies := outRes.Cookies()
+	outRes.Body.Close()
+	if len(outCookies) == 0 || outCookies[0].MaxAge >= 0 {
+		t.Fatalf("expected expired cookie on logout, got %+v", outCookies)
+	}
+}
