@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
@@ -387,11 +387,6 @@ export default function App() {
     }
   };
 
-  const totalSpend = useMemo(
-    () => (data?.tasks ?? []).reduce((sum, t) => sum + (t.cost_usd || 0), 0),
-    [data?.tasks]
-  );
-
   if (route === '/') {
     return <LandingPage onNavigate={navigate} authStatus={authStatus} />;
   }
@@ -441,7 +436,6 @@ export default function App() {
     { label: 'Active Leases', value: String(data?.stats.active_leases ?? 0) },
     { label: 'Open Gates', value: String(openGateCount), warn: openGateCount > 0 },
     { label: 'Living Artifacts', value: String(data?.stats.artifact_count ?? 0) },
-    { label: 'Total Spend', value: `$${totalSpend.toFixed(2)}` },
   ];
 
   const selectorItems: WorkspaceItem[] =
@@ -639,7 +633,7 @@ export default function App() {
         {/* Hairline-divided Telemetry Strip */}
         <section
           aria-label="Workspace telemetry"
-          className="rounded-xl border border-zinc-800 bg-[#111114] grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-zinc-800/90 tabular-nums overflow-hidden"
+          className="rounded-xl border border-zinc-800 bg-[#111114] grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-zinc-800/90 tabular-nums overflow-hidden"
         >
           {metrics.map((m) => (
             <div key={m.label} className="px-4 py-3 flex flex-col justify-between gap-1">
