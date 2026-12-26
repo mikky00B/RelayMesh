@@ -94,3 +94,36 @@ func TestCompileBriefIncludesTaintWarning(t *testing.T) {
 		t.Fatalf("expected goal in brief:\n%s", brief)
 	}
 }
+
+func TestCompileBriefAlwaysIncludesReportingInstructions(t *testing.T) {
+	many := make([]EventEnvelope, 0, 80)
+	for i := 1; i <= 80; i++ {
+		many = append(many, EventEnvelope{
+			Seq:     int64(i),
+			Type:    EventMessagePosted,
+			Actor:   Actor{Kind: ActorAgent, ID: "muse-manager", TrustTier: TrustT1Sandboxed},
+			Payload: json.RawMessage(`{"body":"` + strings.Repeat("x", 200) + `"}`),
+		})
+	}
+	brief := CompileBrief(BriefInput{
+		WorkspaceID:   "ws_test",
+		AgentID:       "antigravity",
+		CursorFromSeq: 0,
+		CursorToSeq:   80,
+		MaxChars:      1200,
+		Task: &TaskSummary{
+			TaskID: "task_123",
+			Title:  "Presence check",
+			State:  TaskStateQueued,
+			Contract: HandoffContract{
+				Goal: "Confirm presence",
+			},
+		},
+		UnreadEvents: many,
+	})
+	for _, want := range []string{"Reporting Instructions (Required)", "thread_post", "artifact_patch", "task_complete", "task_fail", "ws_test", "task_123", "antigravity"} {
+		if !strings.Contains(brief, want) {
+			t.Fatalf("expected %q in truncated brief:\n%s", want, brief)
+		}
+	}
+}

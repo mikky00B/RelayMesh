@@ -2,12 +2,16 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
 
 	"github.com/mikky00B/RelayMesh/internal/core"
 )
+
+// ErrRunStatusUnsupported indicates an adapter cannot report terminal run outcomes.
+var ErrRunStatusUnsupported = errors.New("adapter does not support run status monitoring")
 
 // WakeMode describes how relayd delivers wake-ups to an agent harness.
 type WakeMode string
@@ -67,6 +71,22 @@ type ProgressEvent struct {
 	Summary    string  `json:"summary"`
 	TokensUsed int     `json:"tokens_used,omitempty"`
 	CostUSD    float64 `json:"cost_usd,omitempty"`
+}
+
+// RunOutcome describes the terminal result of an autonomous adapter run.
+type RunOutcome struct {
+	RunRef        string `json:"run_ref"`
+	Status        string `json:"status"` // completed | failed | timed_out | cancelled
+	Reason        string `json:"reason,omitempty"`
+	ExitCode      int    `json:"exit_code"`
+	DurationMs    int64  `json:"duration_ms"`
+	OutputSummary string `json:"output_summary,omitempty"`
+}
+
+// RunMonitor is an optional interface implemented by adapters that can report
+// terminal completion/failure outcomes for accepted wake-up runs.
+type RunMonitor interface {
+	WaitRun(ctx context.Context, runRef string) (RunOutcome, error)
 }
 
 // AgentAdapter is the pluggable contract implemented by built-in Go drivers

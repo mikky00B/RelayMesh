@@ -65,6 +65,8 @@ const (
 	// Wake-Up Delivery
 	EventWakeupDispatched      = "wakeup.dispatched"
 	EventWakeupAcked           = "wakeup.acked"
+	EventWakeupCompleted       = "wakeup.completed"
+	EventWakeupFailed          = "wakeup.failed"
 	EventWakeupFallbackToHuman = "wakeup.fallback_to_human"
 )
 
@@ -331,6 +333,32 @@ type WakeupAckedPayload struct {
 	Accepted       bool   `json:"accepted"`
 	RunRef         string `json:"run_ref,omitempty"`
 	FallbackReason string `json:"fallback_reason,omitempty"`
+}
+
+// WakeupCompletedPayload is the payload for wakeup.completed.
+type WakeupCompletedPayload struct {
+	WakeupID      string `json:"wakeup_id"`
+	AgentID       string `json:"agent_id"`
+	TaskID        string `json:"task_id"`
+	RunRef        string `json:"run_ref"`
+	Transport     string `json:"transport,omitempty"`
+	ExitCode      int    `json:"exit_code"`
+	DurationMs    int64  `json:"duration_ms"`
+	OutputSummary string `json:"output_summary,omitempty"`
+}
+
+// WakeupFailedPayload is the payload for wakeup.failed.
+type WakeupFailedPayload struct {
+	WakeupID      string `json:"wakeup_id"`
+	AgentID       string `json:"agent_id"`
+	TaskID        string `json:"task_id"`
+	RunRef        string `json:"run_ref,omitempty"`
+	Transport     string `json:"transport,omitempty"`
+	Reason        string `json:"reason"`
+	ExitCode      int    `json:"exit_code"`
+	DurationMs    int64  `json:"duration_ms"`
+	OutputSummary string `json:"output_summary,omitempty"`
+	Retryable     bool   `json:"retryable,omitempty"`
 }
 
 // WakeupFallbackPayload is the payload for wakeup.fallback_to_human.

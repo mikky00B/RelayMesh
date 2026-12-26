@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -10,8 +11,11 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/adapter"
 	"github.com/mikky00B/RelayMesh/internal/core"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
+	"github.com/mikky00B/RelayMesh/internal/verifier"
 	"github.com/mikky00B/RelayMesh/internal/worktree"
 )
+
+const defaultRunTimeout = 30 * time.Minute
 
 // Config configures the goroutine Wake-Up Supervisor and TTL Lease Reaper.
 type Config struct {
@@ -22,11 +26,26 @@ type Config struct {
 	LeaseReapInterval time.Duration
 	MaxWakeRetries    int
 	RetryBaseDelay    time.Duration
+	RunTimeout        time.Duration
+	VerifierChecks    []verifier.Check
+}
+
+// InFlightRun tracks an active wake-up run until it reaches a terminal event.
+type InFlightRun struct {
+	TaskID      string
+	WakeupID    string
+	AgentID     string
+	Transport   string
+	RunRef      string
+	Worktree    string
+	StartedAt   time.Time
+	DispatchSeq int64
+	Cancel      context.CancelFunc
 }
 
 // Supervisor monitors runnable DAG tasks, provisions isolated Git worktrees,
 // compiles Scoped Briefs, dispatches autonomous adapter wake-ups with backoff,
-// and reaps expired TTL leases.
+// tracks run lifecycles to completion/failure/timeout, and reaps expired TTL leases.
 type Supervisor struct {
 	store *sqlite.Store
 	reg   *adapter.Registry
@@ -34,7 +53,7 @@ type Supervisor struct {
 	cfg   Config
 
 	mu     sync.Mutex
-	active map[string]string // task_id -> run_ref (or "pull_notified")
+	active map[string]*InFlightRun
 }
 
 // New constructs a Supervisor. If cfg.RepoRoot is non-empty, a worktree.Manager is initialized.
@@ -54,6 +73,9 @@ func New(store *sqlite.Store, reg *adapter.Registry, cfg Config) *Supervisor {
 	if cfg.RetryBaseDelay <= 0 {
 		cfg.RetryBaseDelay = 200 * time.Millisecond
 	}
+	if cfg.RunTimeout <= 0 {
+		cfg.RunTimeout = defaultRunTimeout
+	}
 	var wtMgr *worktree.Manager
 	if cfg.RepoRoot != "" {
 		wtMgr = worktree.NewManager(cfg.RepoRoot)
@@ -63,7 +85,7 @@ func New(store *sqlite.Store, reg *adapter.Registry, cfg Config) *Supervisor {
 		reg:    reg,
 		wt:     wtMgr,
 		cfg:    cfg,
-		active: make(map[string]string),
+		active: make(map[string]*InFlightRun),
 	}
 }
 
@@ -74,7 +96,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	defer pollTicker.Stop()
 	defer reapTicker.Stop()
 
-	slog.Info("supervisor started", "workspace", s.cfg.WorkspaceID, "repo", s.cfg.RepoRoot, "mcp_url", s.cfg.MCPURL)
+	slog.Info("supervisor started",
+		"workspace", s.cfg.WorkspaceID,
+		"repo", s.cfg.RepoRoot,
+		"mcp_url", s.cfg.MCPURL,
+		"run_timeout", s.cfg.RunTimeout,
+	)
 	for {
 		select {
 		case <-ctx.Done():
@@ -94,10 +121,44 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 }
 
-// MarkDone clears a task from the in-flight dispatch map so it can be cleanly finished or re-dispatched.
+// MarkDone cancels any active run monitor for taskID and clears it from the in-flight map.
 func (s *Supervisor) MarkDone(taskID string) {
 	s.mu.Lock()
+	run := s.active[taskID]
 	delete(s.active, taskID)
+	s.mu.Unlock()
+	if run != nil && run.Cancel != nil {
+		run.Cancel()
+	}
+}
+
+// InFlightCount returns the number of tasks currently tracked in flight.
+func (s *Supervisor) InFlightCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.active)
+}
+
+// InFlightRuns returns a snapshot of all currently active runs.
+func (s *Supervisor) InFlightRuns() []InFlightRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]InFlightRun, 0, len(s.active))
+	for _, r := range s.active {
+		if r != nil {
+			cp := *r
+			cp.Cancel = nil
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+func (s *Supervisor) clearIfSame(taskID string, run *InFlightRun) {
+	s.mu.Lock()
+	if s.active[taskID] == run {
+		delete(s.active, taskID)
+	}
 	s.mu.Unlock()
 }
 
@@ -212,10 +273,23 @@ func (s *Supervisor) dispatchTask(ctx context.Context, task core.TaskSummary) er
 			NotificationChannel: "human_inbox",
 		})
 		s.mu.Lock()
-		s.active[task.TaskID] = "pull_notified"
+		s.active[task.TaskID] = &InFlightRun{
+			TaskID:    task.TaskID,
+			WakeupID:  wakeupID,
+			AgentID:   manifest.ID,
+			Transport: string(manifest.WakeMode),
+			RunRef:    "pull_notified",
+			StartedAt: time.Now().UTC(),
+		}
 		s.mu.Unlock()
 		return nil
 	}
+
+	timeout := s.cfg.RunTimeout
+	if task.Contract.Budget.TimeoutMs > 0 {
+		timeout = time.Duration(task.Contract.Budget.TimeoutMs) * time.Millisecond
+	}
+	dispatchSeq := s.store.MaxSeq(ctx, s.cfg.WorkspaceID)
 
 	payload := adapter.WakePayload{
 		WakeupID:         wakeupID,
@@ -226,7 +300,7 @@ func (s *Supervisor) dispatchTask(ctx context.Context, task core.TaskSummary) er
 		WorktreePath:     wtPath,
 		MCPURL:           s.cfg.MCPURL,
 		ScopedToken:      core.NewID("tok"),
-		TimeoutMs:        task.Contract.Budget.TimeoutMs,
+		TimeoutMs:        timeout.Milliseconds(),
 	}
 
 	var lastAck adapter.WakeAck
@@ -251,9 +325,22 @@ func (s *Supervisor) dispatchTask(ctx context.Context, task core.TaskSummary) er
 				Accepted: true,
 				RunRef:   ack.RunRef,
 			})
+			monitorCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			run := &InFlightRun{
+				TaskID:      task.TaskID,
+				WakeupID:    wakeupID,
+				AgentID:     manifest.ID,
+				Transport:   string(manifest.WakeMode),
+				RunRef:      ack.RunRef,
+				Worktree:    wtPath,
+				StartedAt:   time.Now().UTC(),
+				DispatchSeq: dispatchSeq,
+				Cancel:      cancel,
+			}
 			s.mu.Lock()
-			s.active[task.TaskID] = ack.RunRef
+			s.active[task.TaskID] = run
 			s.mu.Unlock()
+			go s.monitorRun(monitorCtx, adp, run)
 			return nil
 		}
 	}
@@ -273,7 +360,198 @@ func (s *Supervisor) dispatchTask(ctx context.Context, task core.TaskSummary) er
 		NotificationChannel: "human_inbox",
 	})
 	s.mu.Lock()
-	s.active[task.TaskID] = "fallback_notified"
+	s.active[task.TaskID] = &InFlightRun{
+		TaskID:    task.TaskID,
+		WakeupID:  wakeupID,
+		AgentID:   manifest.ID,
+		Transport: string(manifest.WakeMode),
+		RunRef:    "fallback_notified",
+		StartedAt: time.Now().UTC(),
+	}
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *Supervisor) monitorRun(ctx context.Context, adp adapter.AgentAdapter, run *InFlightRun) {
+	defer func() {
+		if run.Cancel != nil {
+			run.Cancel()
+		}
+		s.clearIfSame(run.TaskID, run)
+	}()
+
+	if mon, ok := adp.(adapter.RunMonitor); ok {
+		outcome, err := mon.WaitRun(ctx, run.RunRef)
+		if errors.Is(err, adapter.ErrRunStatusUnsupported) {
+			s.pollBlackboardRun(ctx, adp, run)
+			return
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || outcome.Status == "timed_out" {
+			_ = adp.Cancel(context.Background(), run.RunRef)
+			outcome.RunRef = run.RunRef
+			outcome.Status = "timed_out"
+			outcome.Reason = "timeout"
+			if outcome.DurationMs <= 0 {
+				outcome.DurationMs = time.Since(run.StartedAt).Milliseconds()
+			}
+			s.finalizeRun(run, outcome)
+			return
+		}
+		if errors.Is(ctx.Err(), context.Canceled) && outcome.Status != "completed" && outcome.Status != "failed" {
+			// Explicitly cleared via MarkDone (e.g. task completed externally or verifier ran).
+			return
+		}
+		if outcome.RunRef == "" {
+			outcome.RunRef = run.RunRef
+		}
+		if outcome.DurationMs <= 0 {
+			outcome.DurationMs = time.Since(run.StartedAt).Milliseconds()
+		}
+		if err != nil && outcome.Status == "" {
+			outcome.Status = "failed"
+			outcome.Reason = err.Error()
+		}
+		s.finalizeRun(run, outcome)
+		return
+	}
+
+	s.pollBlackboardRun(ctx, adp, run)
+}
+
+func (s *Supervisor) pollBlackboardRun(ctx context.Context, adp adapter.AgentAdapter, run *InFlightRun) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			dur := time.Since(run.StartedAt).Milliseconds()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				_ = adp.Cancel(context.Background(), run.RunRef)
+				s.finalizeRun(run, adapter.RunOutcome{
+					RunRef:     run.RunRef,
+					Status:     "timed_out",
+					Reason:     "timeout",
+					DurationMs: dur,
+				})
+			}
+			return
+		case <-ticker.C:
+			task, err := s.store.GetTask(context.Background(), s.cfg.WorkspaceID, run.TaskID)
+			if err != nil {
+				continue
+			}
+			switch task.State {
+			case core.TaskStateCompleted:
+				s.finalizeRun(run, adapter.RunOutcome{
+					RunRef:     run.RunRef,
+					Status:     "completed",
+					ExitCode:   0,
+					DurationMs: time.Since(run.StartedAt).Milliseconds(),
+				})
+				return
+			case core.TaskStateFailed, core.TaskStateCancelled:
+				s.finalizeRun(run, adapter.RunOutcome{
+					RunRef:     run.RunRef,
+					Status:     "failed",
+					Reason:     "task_" + task.State,
+					DurationMs: time.Since(run.StartedAt).Milliseconds(),
+				})
+				return
+			}
+		}
+	}
+}
+
+func (s *Supervisor) finalizeRun(run *InFlightRun, outcome adapter.RunOutcome) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if outcome.Status == "completed" {
+		summary := outcome.OutputSummary
+		if summary == "" {
+			summary = "agent run completed"
+		}
+		_ = s.store.RecordWakeupCompleted(ctx, s.cfg.WorkspaceID, core.WakeupCompletedPayload{
+			WakeupID:      run.WakeupID,
+			AgentID:       run.AgentID,
+			TaskID:        run.TaskID,
+			RunRef:        run.RunRef,
+			Transport:     run.Transport,
+			ExitCode:      outcome.ExitCode,
+			DurationMs:    outcome.DurationMs,
+			OutputSummary: outcome.OutputSummary,
+		})
+
+		task, err := s.store.GetTask(ctx, s.cfg.WorkspaceID, run.TaskID)
+		if err != nil {
+			return
+		}
+		if task.State == core.TaskStateQueued || task.State == core.TaskStateRunning || task.State == core.TaskStateLeased {
+			if outcome.OutputSummary != "" {
+				hasActivity, _ := s.store.HasAgentActivitySince(ctx, s.cfg.WorkspaceID, run.TaskID, run.AgentID, run.DispatchSeq)
+				if !hasActivity {
+					_, _ = s.store.PostThread(ctx, sqlite.ThreadPostParams{
+						WorkspaceID: s.cfg.WorkspaceID,
+						TaskID:      run.TaskID,
+						AuthorID:    run.AgentID,
+						TrustTier:   core.TrustT1Sandboxed,
+						Body:        outcome.OutputSummary,
+						IdempotencyKey: "sup-reply:" + run.WakeupID,
+					})
+				}
+			}
+			if len(s.cfg.VerifierChecks) > 0 {
+				_, _ = verifier.RunChecks(ctx, s.store, s.cfg.WorkspaceID, run.TaskID, run.Worktree, s.cfg.VerifierChecks)
+			} else {
+				_ = s.store.CompleteTask(ctx, s.cfg.WorkspaceID, run.TaskID, run.AgentID, summary, nil, "sup-complete:"+run.WakeupID)
+			}
+		}
+		return
+	}
+
+	reason := outcome.Reason
+	if reason == "" {
+		reason = outcome.Status
+	}
+	if reason == "" {
+		reason = "failed"
+	}
+	_ = s.store.RecordWakeupFailed(ctx, s.cfg.WorkspaceID, core.WakeupFailedPayload{
+		WakeupID:      run.WakeupID,
+		AgentID:       run.AgentID,
+		TaskID:        run.TaskID,
+		RunRef:        run.RunRef,
+		Transport:     run.Transport,
+		Reason:        reason,
+		ExitCode:      outcome.ExitCode,
+		DurationMs:    outcome.DurationMs,
+		OutputSummary: outcome.OutputSummary,
+		Retryable:     false,
+	})
+
+	task, err := s.store.GetTask(ctx, s.cfg.WorkspaceID, run.TaskID)
+	if err != nil {
+		return
+	}
+	if task.State == core.TaskStateQueued || task.State == core.TaskStateRunning || task.State == core.TaskStateLeased {
+		msg := outcome.OutputSummary
+		if msg == "" {
+			msg = reason
+		} else if !containsText(msg, reason) {
+			msg = reason + ": " + msg
+		}
+		_ = s.store.FailTask(ctx, s.cfg.WorkspaceID, run.TaskID, run.AgentID, reason, msg, false, "sup-fail:"+run.WakeupID)
+	}
+}
+
+func containsText(haystack, needle string) bool {
+	return len(needle) > 0 && len(haystack) >= len(needle) && (haystack == needle || func() bool {
+		for i := 0; i+len(needle) <= len(haystack); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	}())
 }

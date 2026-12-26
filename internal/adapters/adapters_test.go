@@ -2,7 +2,9 @@ package adapters
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,7 +36,7 @@ func TestDefaultRegistryAndFallback(t *testing.T) {
 }
 
 func TestCLIDriverWakeAndCancel(t *testing.T) {
-	t.Setenv("RELAYMESH_TEST_CLI", "1")
+	t.Setenv("RELAYMESH_TEST_CLI", "sleep")
 	drv := NewCLIDriver(adapter.Manifest{
 		ID:       "helper-cli",
 		WakeMode: adapter.WakePushCLI,
@@ -66,9 +68,64 @@ func TestCLIDriverWakeAndCancel(t *testing.T) {
 	}
 }
 
-func TestHelperCLIProcess(t *testing.T) {
-	if os.Getenv("RELAYMESH_TEST_CLI") != "1" {
-		return
+func TestCLIDriverWaitRunOutcomes(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Exit 0 with stdout summary
+	t.Setenv("RELAYMESH_TEST_CLI", "ok")
+	drvOK := NewCLIDriver(adapter.Manifest{ID: "helper-ok", WakeMode: adapter.WakePushCLI}, CLIConfig{
+		Binary:   os.Args[0],
+		BaseArgs: []string{"-test.run=TestHelperCLIProcess"},
+	})
+	ack, err := drvOK.Wake(ctx, adapter.WakePayload{TaskID: "t_ok", BriefMarkdown: "hi", TimeoutMs: 5000})
+	if err != nil || !ack.Accepted {
+		t.Fatalf("wake ok failed: %+v %v", ack, err)
 	}
-	time.Sleep(2 * time.Second)
+	out, err := drvOK.WaitRun(ctx, ack.RunRef)
+	if err != nil || out.Status != "completed" || out.ExitCode != 0 || !strings.Contains(out.OutputSummary, "HELLO_FROM_CLI") {
+		t.Fatalf("unexpected ok outcome: %+v err=%v", out, err)
+	}
+
+	// 2. Non-zero exit
+	t.Setenv("RELAYMESH_TEST_CLI", "fail")
+	drvFail := NewCLIDriver(adapter.Manifest{ID: "helper-fail", WakeMode: adapter.WakePushCLI}, CLIConfig{
+		Binary:   os.Args[0],
+		BaseArgs: []string{"-test.run=TestHelperCLIProcess"},
+	})
+	ackF, err := drvFail.Wake(ctx, adapter.WakePayload{TaskID: "t_fail", BriefMarkdown: "hi", TimeoutMs: 5000})
+	if err != nil || !ackF.Accepted {
+		t.Fatalf("wake fail failed: %+v %v", ackF, err)
+	}
+	outF, err := drvFail.WaitRun(ctx, ackF.RunRef)
+	if err != nil || outF.Status != "failed" || outF.ExitCode == 0 || !strings.Contains(outF.OutputSummary, "BOOM_ERROR") {
+		t.Fatalf("unexpected fail outcome: %+v err=%v", outF, err)
+	}
+
+	// 3. Timeout
+	t.Setenv("RELAYMESH_TEST_CLI", "sleep")
+	drvTO := NewCLIDriver(adapter.Manifest{ID: "helper-to", WakeMode: adapter.WakePushCLI}, CLIConfig{
+		Binary:   os.Args[0],
+		BaseArgs: []string{"-test.run=TestHelperCLIProcess"},
+	})
+	ackT, err := drvTO.Wake(ctx, adapter.WakePayload{TaskID: "t_to", BriefMarkdown: "hi", TimeoutMs: 250})
+	if err != nil || !ackT.Accepted {
+		t.Fatalf("wake timeout failed: %+v %v", ackT, err)
+	}
+	outT, err := drvTO.WaitRun(ctx, ackT.RunRef)
+	if err != nil || outT.Status != "timed_out" || outT.Reason != "timeout" {
+		t.Fatalf("unexpected timeout outcome: %+v err=%v", outT, err)
+	}
+}
+
+func TestHelperCLIProcess(t *testing.T) {
+	switch os.Getenv("RELAYMESH_TEST_CLI") {
+	case "sleep":
+		time.Sleep(3 * time.Second)
+	case "ok":
+		fmt.Println("HELLO_FROM_CLI")
+		os.Exit(0)
+	case "fail":
+		fmt.Fprintln(os.Stderr, "BOOM_ERROR")
+		os.Exit(2)
+	}
 }

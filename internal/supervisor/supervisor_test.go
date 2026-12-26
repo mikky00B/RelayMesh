@@ -202,3 +202,187 @@ func TestPhase1EndToEndAutonomousDAGAndTaintGate(t *testing.T) {
 	// Clean up created worktree.
 	_ = wtMgr.Cleanup(ctx, codexWorktree)
 }
+
+type fakeMonitorAdapter struct {
+	fakePushAdapter
+	waitFn   func(ctx context.Context, runRef string) (adapter.RunOutcome, error)
+	cancelFn func(runRef string)
+}
+
+func (f *fakeMonitorAdapter) WaitRun(ctx context.Context, runRef string) (adapter.RunOutcome, error) {
+	return f.waitFn(ctx, runRef)
+}
+
+func (f *fakeMonitorAdapter) Cancel(_ context.Context, runRef string) error {
+	if f.cancelFn != nil {
+		f.cancelFn(runRef)
+	}
+	return nil
+}
+
+func waitFor(t *testing.T, timeout time.Duration, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("condition not met within %s", timeout)
+}
+
+func TestSupervisorRunTrackingCompletionAndDependentUnlock(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "sup_comp.db"), "sup-comp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	reg := adapter.NewRegistry()
+	_ = reg.Add(&fakeMonitorAdapter{
+		fakePushAdapter: fakePushAdapter{
+			manifest: adapter.Manifest{
+				ID: "antigravity", AdapterName: "fake-agy", DisplayName: "Antigravity", Version: "0.1.0",
+				WakeMode: adapter.WakePushRPC, DefaultTrustTier: core.TrustT1Sandboxed,
+			},
+			onWake: func(_ context.Context, p adapter.WakePayload) (adapter.WakeAck, error) {
+				if !strings.Contains(p.BriefMarkdown, "Reporting Instructions (Required)") {
+					t.Errorf("expected reporting instructions in brief")
+				}
+				return adapter.WakeAck{Accepted: true, RunRef: "run_agy_" + p.TaskID}, nil
+			},
+		},
+		waitFn: func(_ context.Context, runRef string) (adapter.RunOutcome, error) {
+			time.Sleep(25 * time.Millisecond)
+			return adapter.RunOutcome{
+				RunRef:        runRef,
+				Status:        "completed",
+				ExitCode:      0,
+				DurationMs:    25,
+				OutputSummary: "PONG — Antigravity is online",
+			}, nil
+		},
+	})
+
+	sup := New(store, reg, Config{WorkspaceID: "ws_1", RetryBaseDelay: 5 * time.Millisecond})
+	_, t1, err := store.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID: "ws_1", TaskID: "t_1", Title: "Wake test",
+		Contract: core.HandoffContract{Goal: "Say PONG", PreferredAgent: "antigravity"},
+		Actor:    core.Actor{Kind: core.ActorAgent, ID: "muse-manager", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, t2, err := store.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID: "ws_1", TaskID: "t_2", Title: "Follow-up task",
+		Contract: core.HandoffContract{Goal: "Depends on t_1", DependsOn: []string{t1}, PreferredAgent: "antigravity"},
+		Actor:    core.Actor{Kind: core.ActorAgent, ID: "muse-manager", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := sup.StepOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("expected 1 dispatched task, got n=%d err=%v", n, err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		got, err := store.GetTask(ctx, "ws_1", t1)
+		return err == nil && got.State == core.TaskStateCompleted && got.WakeStatus == "completed" && sup.InFlightCount() == 0
+	})
+
+	// Verify event lifecycle and fallback thread_post captured output summary
+	events, err := store.ListEventsSince(ctx, "ws_1", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, ev := range events {
+		seen[ev.Type] = true
+	}
+	for _, req := range []string{core.EventWakeupDispatched, core.EventWakeupAcked, core.EventWakeupCompleted, core.EventMessagePosted, core.EventTaskCompleted} {
+		if !seen[req] {
+			t.Fatalf("missing event %q in %+v", req, seen)
+		}
+	}
+
+	// Dependent task t_2 should now be unblocked and dispatched
+	if n2, err := sup.StepOnce(ctx); err != nil || n2 != 1 {
+		t.Fatalf("expected dependent task t_2 dispatched, got n=%d err=%v", n2, err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		got, err := store.GetTask(ctx, "ws_1", t2)
+		return err == nil && got.State == core.TaskStateCompleted && sup.InFlightCount() == 0
+	})
+}
+
+func TestSupervisorRunTrackingFailureAndTimeout(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "sup_fail.db"), "sup-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cancelled := false
+	reg := adapter.NewRegistry()
+	_ = reg.Add(&fakeMonitorAdapter{
+		fakePushAdapter: fakePushAdapter{
+			manifest: adapter.Manifest{
+				ID: "failer", AdapterName: "fake-failer", DisplayName: "Failer", Version: "0.1.0",
+				WakeMode: adapter.WakePushCLI, DefaultTrustTier: core.TrustT1Sandboxed,
+			},
+			onWake: func(_ context.Context, p adapter.WakePayload) (adapter.WakeAck, error) {
+				return adapter.WakeAck{Accepted: true, RunRef: "run_fail_" + p.TaskID}, nil
+			},
+		},
+		waitFn: func(wctx context.Context, runRef string) (adapter.RunOutcome, error) {
+			if strings.Contains(runRef, "t_to") {
+				<-wctx.Done()
+				return adapter.RunOutcome{}, wctx.Err()
+			}
+			return adapter.RunOutcome{
+				RunRef:        runRef,
+				Status:        "failed",
+				Reason:        "exit status 1",
+				ExitCode:      1,
+				DurationMs:    12,
+				OutputSummary: "stderr boom",
+			}, nil
+		},
+		cancelFn: func(runRef string) {
+			if strings.Contains(runRef, "t_to") {
+				cancelled = true
+			}
+		},
+	})
+
+	sup := New(store, reg, Config{WorkspaceID: "ws_f", RunTimeout: 120 * time.Millisecond, RetryBaseDelay: 5 * time.Millisecond})
+
+	_, tFail, _ := store.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID: "ws_f", TaskID: "t_fail", Title: "Failing run",
+		Contract: core.HandoffContract{Goal: "Crash", PreferredAgent: "failer"},
+		Actor:    core.Actor{Kind: core.ActorHuman, ID: "owner", TrustTier: core.TrustT1Sandboxed},
+	})
+	_, tTO, _ := store.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID: "ws_f", TaskID: "t_to", Title: "Timed out run",
+		Contract: core.HandoffContract{Goal: "Hang forever", PreferredAgent: "failer"},
+		Actor:    core.Actor{Kind: core.ActorHuman, ID: "owner", TrustTier: core.TrustT1Sandboxed},
+	})
+
+	if _, err := sup.StepOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		f, err1 := store.GetTask(ctx, "ws_f", tFail)
+		to, err2 := store.GetTask(ctx, "ws_f", tTO)
+		return err1 == nil && err2 == nil &&
+			f.State == core.TaskStateFailed && f.WakeStatus == "failed" &&
+			to.State == core.TaskStateFailed && to.WakeStatus == "timed_out" &&
+			sup.InFlightCount() == 0
+	})
+	if !cancelled {
+		t.Fatal("expected Cancel to be called on timed-out run")
+	}
+}

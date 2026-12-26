@@ -12,6 +12,10 @@ func NewAntigravityAdapter(cfg CLIConfig) adapter.AgentAdapter {
 	if cfg.Binary == "" {
 		cfg.Binary = "agy"
 	}
+	if len(cfg.BaseArgs) == 0 && cfg.PromptFlag == "" {
+		cfg.BaseArgs = []string{"--dangerously-skip-permissions"}
+		cfg.PromptFlag = "--print"
+	}
 	return NewCLIDriver(adapter.Manifest{
 		ID:                "antigravity",
 		AdapterName:       "@relaymesh/adapter-antigravity",

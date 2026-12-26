@@ -18,9 +18,13 @@ type TaskSummary struct {
 	HopCount      int             `json:"hop_count"`
 	TurnCount     int             `json:"turn_count"`
 	CostUSD       float64         `json:"cost_usd"`
-	Tainted       bool            `json:"tainted"`
-	Branch        string          `json:"branch,omitempty"`
-	Contract      HandoffContract `json:"contract"`
+	Tainted        bool            `json:"tainted"`
+	Branch         string          `json:"branch,omitempty"`
+	WakeStatus     string          `json:"wake_status,omitempty"`
+	WakeRunRef     string          `json:"wake_run_ref,omitempty"`
+	WakeDurationMs int64           `json:"wake_duration_ms,omitempty"`
+	WakeSummary    string          `json:"wake_summary,omitempty"`
+	Contract       HandoffContract `json:"contract"`
 }
 
 // ArtifactSummary describes a versioned artifact header (not full body).
@@ -159,10 +163,13 @@ func CompileBrief(in BriefInput) string {
 		b.WriteString("\n")
 	}
 
+	footer := buildReportingInstructions(in)
+
 	b.WriteString("## Unread Event Delta\n")
 	if len(in.UnreadEvents) == 0 {
 		b.WriteString("_No new events since your last cursor._\n")
 	} else {
+		reserve := len(footer) + 96
 		for _, e := range in.UnreadEvents {
 			taintMark := ""
 			if e.Taint.Tainted {
@@ -174,7 +181,7 @@ func CompileBrief(in BriefInput) string {
 			}
 			line := fmt.Sprintf("- `#%d` `%s` by `%s` (%s)%s: %s\n",
 				e.Seq, e.Type, e.Actor.ID, e.Actor.TrustTier, taintMark, payloadPreview)
-			if b.Len()+len(line) > maxChars-64 {
+			if b.Len()+len(line)+reserve > maxChars {
 				b.WriteString("- _...additional events truncated to fit brief budget..._\n")
 				break
 			}
@@ -182,11 +189,36 @@ func CompileBrief(in BriefInput) string {
 		}
 	}
 
+	b.WriteString(footer)
 	out := b.String()
 	if len(out) > maxChars {
-		return out[:maxChars-32] + "\n\n_...(brief truncated)..._\n"
+		headBudget := maxChars - len(footer) - 36
+		if headBudget < 64 {
+			if len(footer) < maxChars {
+				return footer
+			}
+			return out[:maxChars]
+		}
+		return out[:headBudget] + "\n\n_...(brief truncated)..._\n" + footer
 	}
 	return out
+}
+
+func buildReportingInstructions(in BriefInput) string {
+	taskRef := "<task_id>"
+	if in.Task != nil && in.Task.TaskID != "" {
+		taskRef = in.Task.TaskID
+	}
+	agentRef := nonEmpty(in.AgentID, "<your_agent_id>")
+	wsRef := nonEmpty(in.WorkspaceID, "default")
+	return fmt.Sprintf(
+		"\n## Reporting Instructions (Required)\n"+
+			"Before exiting, report your outcome on the RelayMesh blackboard (`workspace_id`: `%s`, `task_id`: `%s`, `author_id`: `%s`):\n"+
+			"1. Post your concise result or reply via `thread_post` (`workspace_id`, `task_id`, `author_id`, `body`).\n"+
+			"2. Publish any code/doc deliverables via `artifact_patch` (`workspace_id`, `task_id`, `author_id`).\n"+
+			"3. Close the task via `task_complete` (with `summary` and optional `artifact_refs`) — or `task_fail` if unrecoverable.\n",
+		wsRef, taskRef, agentRef,
+	)
 }
 
 func collectTaint(task *TaskSummary, events []EventEnvelope) []string {

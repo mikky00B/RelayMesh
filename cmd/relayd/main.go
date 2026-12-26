@@ -75,6 +75,7 @@ func main() {
 	var cloudURL string
 	var deviceKeyPath string
 	var syncE2EKeyB64 string
+	var runTimeout time.Duration
 	defaultKeyPath := filepath.Join(home, ".relaymesh", "device_key.json")
 	serveCmd := &cobra.Command{
 		Use:   "serve",
@@ -138,6 +139,7 @@ func main() {
 					WorkspaceID: serveWorkspace,
 					RepoRoot:    repoRoot,
 					MCPURL:      "http://" + addr + "/mcp",
+					RunTimeout:  runTimeout,
 				})
 				go func() {
 					_ = sup.Run(ctx)
@@ -195,6 +197,7 @@ func main() {
 	serveCmd.Flags().StringVar(&cloudURL, "cloud-url", "", "Outbound relay-cloud WebSocket URL (e.g. wss://hub.example.com/sync/ws)")
 	serveCmd.Flags().StringVar(&deviceKeyPath, "device-key", defaultKeyPath, "Path to Ed25519 device keypair JSON")
 	serveCmd.Flags().StringVar(&syncE2EKeyB64, "sync-e2e-key", "", "Optional base64 32-byte AES-256-GCM key for E2E encrypted payloads")
+	serveCmd.Flags().DurationVar(&runTimeout, "run-timeout", 30*time.Minute, "Max duration for an acked autonomous agent run before wakeup.failed (reason=timeout)")
 	root.AddCommand(serveCmd)
 
 	syncCmd := &cobra.Command{

@@ -90,11 +90,57 @@ func Open(dbPath, nodeID string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := ensureTaskWakeColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate tasks_view wake columns: %w", err)
+	}
 
 	return &Store{
 		db:    db,
 		clock: core.NewClock(nodeID),
 	}, nil
+}
+
+func ensureTaskWakeColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(tasks_view)`)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	migrations := []struct {
+		name string
+		stmt string
+	}{
+		{"wake_status", `ALTER TABLE tasks_view ADD COLUMN wake_status TEXT NOT NULL DEFAULT ''`},
+		{"wake_run_ref", `ALTER TABLE tasks_view ADD COLUMN wake_run_ref TEXT NOT NULL DEFAULT ''`},
+		{"wake_duration_ms", `ALTER TABLE tasks_view ADD COLUMN wake_duration_ms INTEGER NOT NULL DEFAULT 0`},
+		{"wake_summary", `ALTER TABLE tasks_view ADD COLUMN wake_summary TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, m := range migrations {
+		if existing[m.name] {
+			continue
+		}
+		if _, err := db.Exec(m.stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite database handle.
@@ -366,9 +412,99 @@ func applyProjectionTx(ctx context.Context, tx *sql.Tx, env core.EventEnvelope) 
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return err
 		}
+		nextState := core.TaskStateFailed
+		if p.Retryable {
+			nextState = core.TaskStateQueued
+		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE tasks_view SET state = ?, updated_seq = ? WHERE task_id = ? AND workspace_id = ?`,
-			core.TaskStateFailed, env.Seq, p.TaskID, env.WorkspaceID,
+			nextState, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupDispatched:
+		var p core.WakeupDispatchedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks_view
+			SET wake_status = 'dispatched', updated_seq = ?
+			WHERE task_id = ? AND workspace_id = ?`,
+			env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupAcked:
+		var p core.WakeupAckedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		if env.TaskID == "" {
+			return nil
+		}
+		wakeStatus := "running"
+		if !p.Accepted {
+			wakeStatus = "fallback"
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks_view
+			SET wake_status = ?,
+			    wake_run_ref = CASE WHEN ? != '' THEN ? ELSE wake_run_ref END,
+			    state = CASE WHEN ? AND state = ? THEN ? ELSE state END,
+			    updated_seq = ?
+			WHERE task_id = ? AND workspace_id = ?`,
+			wakeStatus, p.RunRef, p.RunRef, p.Accepted, core.TaskStateQueued, core.TaskStateRunning,
+			env.Seq, env.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupFallbackToHuman:
+		var p core.WakeupFallbackPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks_view
+			SET wake_status = 'fallback', wake_summary = ?, updated_seq = ?
+			WHERE task_id = ? AND workspace_id = ?`,
+			p.Reason, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupCompleted:
+		var p core.WakeupCompletedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks_view
+			SET wake_status = 'completed', wake_run_ref = ?, wake_duration_ms = ?, wake_summary = ?, updated_seq = ?
+			WHERE task_id = ? AND workspace_id = ?`,
+			p.RunRef, p.DurationMs, p.OutputSummary, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupFailed:
+		var p core.WakeupFailedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		wakeStatus := "failed"
+		if p.Reason == "timeout" {
+			wakeStatus = "timed_out"
+		}
+		summary := p.OutputSummary
+		if summary == "" {
+			summary = p.Reason
+		} else if p.Reason != "" && !strings.Contains(summary, p.Reason) {
+			summary = p.Reason + ": " + summary
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks_view
+			SET wake_status = ?, wake_run_ref = ?, wake_duration_ms = ?, wake_summary = ?, updated_seq = ?
+			WHERE task_id = ? AND workspace_id = ?`,
+			wakeStatus, p.RunRef, p.DurationMs, summary, env.Seq, p.TaskID, env.WorkspaceID,
 		)
 		return err
 
@@ -1569,10 +1705,12 @@ func loadTaskSummaryTx(ctx context.Context, tx *sql.Tx, workspaceID, taskID stri
 	var depsJSON, contractJSON string
 	var taintedInt int
 	err := tx.QueryRowContext(ctx, `
-		SELECT task_id, title, state, assigned_agent, depends_on_json, hop_count, turn_count, cost_usd, tainted, COALESCE(branch,''), contract_json
+		SELECT task_id, title, state, assigned_agent, depends_on_json, hop_count, turn_count, cost_usd, tainted, COALESCE(branch,''),
+		       COALESCE(wake_status,''), COALESCE(wake_run_ref,''), COALESCE(wake_duration_ms,0), COALESCE(wake_summary,''), contract_json
 		FROM tasks_view WHERE task_id = ? AND workspace_id = ?`,
 		taskID, workspaceID,
-	).Scan(&ts.TaskID, &ts.Title, &ts.State, &assigned, &depsJSON, &ts.HopCount, &ts.TurnCount, &ts.CostUSD, &taintedInt, &ts.Branch, &contractJSON)
+	).Scan(&ts.TaskID, &ts.Title, &ts.State, &assigned, &depsJSON, &ts.HopCount, &ts.TurnCount, &ts.CostUSD, &taintedInt, &ts.Branch,
+		&ts.WakeStatus, &ts.WakeRunRef, &ts.WakeDurationMs, &ts.WakeSummary, &contractJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -1723,6 +1861,7 @@ func (s *Store) ListRunnableTasks(ctx context.Context, workspaceID string) ([]co
 		if len(c.deps) == 0 && len(c.summary.Contract.DependsOn) > 0 {
 			c.deps = c.summary.Contract.DependsOn
 		}
+		c.summary.DependsOn = c.deps
 		candidates = append(candidates, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -1749,10 +1888,14 @@ func (s *Store) ListRunnableTasks(ctx context.Context, workspaceID string) ([]co
 	return runnable, nil
 }
 
-// CompleteTask emits task.completed and moves the task to completed.
+// CompleteTask emits task.completed, validates task existence, releases any active
+// task://<taskID> lease, and moves the task to completed.
 func (s *Store) CompleteTask(ctx context.Context, workspaceID, taskID, agentID, summary string, outputs []core.ArtifactRef, idem string) error {
 	if workspaceID == "" {
 		workspaceID = "default"
+	}
+	if _, err := s.GetTask(ctx, workspaceID, taskID); err != nil {
+		return fmt.Errorf("task %q not found", taskID)
 	}
 	payload, _ := json.Marshal(core.TaskCompletedPayload{
 		TaskID:          taskID,
@@ -1768,13 +1911,21 @@ func (s *Store) CompleteTask(ctx context.Context, workspaceID, taskID, agentID, 
 		Type:           core.EventTaskCompleted,
 		Payload:        payload,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	s.releaseTaskLeaseBestEffort(ctx, workspaceID, taskID, "completed")
+	return nil
 }
 
-// FailTask emits task.failed and moves the task to failed.
+// FailTask emits task.failed (or requeues if retryable), validates task existence,
+// and releases any active task://<taskID> lease.
 func (s *Store) FailTask(ctx context.Context, workspaceID, taskID, agentID, code, msg string, retryable bool, idem string) error {
 	if workspaceID == "" {
 		workspaceID = "default"
+	}
+	if _, err := s.GetTask(ctx, workspaceID, taskID); err != nil {
+		return fmt.Errorf("task %q not found", taskID)
 	}
 	payload, _ := json.Marshal(core.TaskFailedPayload{
 		TaskID:    taskID,
@@ -1791,7 +1942,36 @@ func (s *Store) FailTask(ctx context.Context, workspaceID, taskID, agentID, code
 		Type:           core.EventTaskFailed,
 		Payload:        payload,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	s.releaseTaskLeaseBestEffort(ctx, workspaceID, taskID, "failed")
+	return nil
+}
+
+func (s *Store) releaseTaskLeaseBestEffort(ctx context.Context, workspaceID, taskID, reason string) {
+	var leaseID, holderID string
+	resourceURI := "task://" + taskID
+	err := s.db.QueryRowContext(ctx, `
+		SELECT lease_id, holder_id FROM leases_view WHERE workspace_id = ? AND resource_uri = ?`,
+		workspaceID, resourceURI,
+	).Scan(&leaseID, &holderID)
+	if err != nil {
+		return
+	}
+	payload, _ := json.Marshal(core.LeaseReleasedPayload{
+		LeaseID:     leaseID,
+		ResourceURI: resourceURI,
+		HolderID:    holderID,
+		Reason:      reason,
+	})
+	_, _ = s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		TaskID:      taskID,
+		Actor:       core.Actor{Kind: core.ActorSystem, ID: "system:supervisor", TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventLeaseReleased,
+		Payload:     payload,
+	})
 }
 
 // ReapExpiredLeases emits lease.expired for all expired leases and requeues any
@@ -1996,6 +2176,66 @@ func (s *Store) RecordWakeupFallback(ctx context.Context, workspaceID string, p 
 		Payload:     raw,
 	})
 	return err
+}
+
+// RecordWakeupCompleted appends wakeup.completed.
+func (s *Store) RecordWakeupCompleted(ctx context.Context, workspaceID string, p core.WakeupCompletedPayload) error {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	raw, _ := json.Marshal(p)
+	_, err := s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		TaskID:      p.TaskID,
+		Actor:       core.Actor{Kind: core.ActorSystem, ID: "system:supervisor", TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventWakeupCompleted,
+		Payload:     raw,
+	})
+	return err
+}
+
+// RecordWakeupFailed appends wakeup.failed.
+func (s *Store) RecordWakeupFailed(ctx context.Context, workspaceID string, p core.WakeupFailedPayload) error {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	raw, _ := json.Marshal(p)
+	_, err := s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		TaskID:      p.TaskID,
+		Actor:       core.Actor{Kind: core.ActorSystem, ID: "system:supervisor", TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventWakeupFailed,
+		Payload:     raw,
+	})
+	return err
+}
+
+// MaxSeq returns the latest event sequence number for workspaceID (0 if empty).
+func (s *Store) MaxSeq(ctx context.Context, workspaceID string) int64 {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	var maxSeq int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?`, workspaceID).Scan(&maxSeq)
+	return maxSeq
+}
+
+// HasAgentActivitySince reports whether agentID (or any non-system actor) posted
+// a message or saved an artifact for taskID after sinceSeq.
+func (s *Store) HasAgentActivitySince(ctx context.Context, workspaceID, taskID, agentID string, sinceSeq int64) (bool, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM events
+		WHERE workspace_id = ? AND task_id = ? AND seq > ?
+		  AND actor_id = ?
+		  AND type IN (?, ?, ?)`,
+		workspaceID, taskID, sinceSeq, agentID,
+		core.EventMessagePosted, core.EventArtifactCreated, core.EventArtifactPatched,
+	).Scan(&count)
+	return count > 0, err
 }
 
 // ListEventsSince returns events for workspaceID with seq > afterSeq ordered ascending.
@@ -2231,7 +2471,8 @@ func (s *Store) ListTasks(ctx context.Context, workspaceID string) ([]core.TaskS
 		workspaceID = "default"
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT task_id, title, state, assigned_agent, depends_on_json, hop_count, turn_count, cost_usd, tainted, COALESCE(branch,''), contract_json
+		SELECT task_id, title, state, assigned_agent, depends_on_json, hop_count, turn_count, cost_usd, tainted, COALESCE(branch,''),
+		       COALESCE(wake_status,''), COALESCE(wake_run_ref,''), COALESCE(wake_duration_ms,0), COALESCE(wake_summary,''), contract_json
 		FROM tasks_view WHERE workspace_id = ? ORDER BY updated_seq DESC`, workspaceID)
 	if err != nil {
 		return nil, err
@@ -2243,7 +2484,8 @@ func (s *Store) ListTasks(ctx context.Context, workspaceID string) ([]core.TaskS
 		var assigned sql.NullString
 		var depsJSON, contractJSON string
 		var taintedInt int
-		if err := rows.Scan(&ts.TaskID, &ts.Title, &ts.State, &assigned, &depsJSON, &ts.HopCount, &ts.TurnCount, &ts.CostUSD, &taintedInt, &ts.Branch, &contractJSON); err != nil {
+		if err := rows.Scan(&ts.TaskID, &ts.Title, &ts.State, &assigned, &depsJSON, &ts.HopCount, &ts.TurnCount, &ts.CostUSD, &taintedInt, &ts.Branch,
+			&ts.WakeStatus, &ts.WakeRunRef, &ts.WakeDurationMs, &ts.WakeSummary, &contractJSON); err != nil {
 			return nil, err
 		}
 		ts.AssignedAgent = assigned.String

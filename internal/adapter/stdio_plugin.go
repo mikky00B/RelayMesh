@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type rpcRequest struct {
@@ -179,6 +181,45 @@ func (p *StdioPlugin) Wake(ctx context.Context, payload WakePayload) (WakeAck, e
 
 func (p *StdioPlugin) Cancel(ctx context.Context, runRef string) error {
 	return p.call(ctx, "cancel", map[string]any{"run_ref": runRef}, nil)
+}
+
+// WaitRun polls the plugin's JSON-RPC run_status method until the run reaches a
+// terminal state or ctx expires. Returns ErrRunStatusUnsupported when the plugin
+// does not implement run_status (JSON-RPC method not found).
+func (p *StdioPlugin) WaitRun(ctx context.Context, runRef string) (RunOutcome, error) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		var outcome RunOutcome
+		err := p.call(ctx, "run_status", map[string]any{"run_ref": runRef}, &outcome)
+		if err != nil {
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "-32601") || strings.Contains(msg, "method not found") || strings.Contains(msg, "unknown method") {
+				return RunOutcome{}, ErrRunStatusUnsupported
+			}
+			if ctx.Err() != nil {
+				return RunOutcome{RunRef: runRef, Status: "timed_out", Reason: "timeout"}, ctx.Err()
+			}
+			return RunOutcome{RunRef: runRef, Status: "failed", Reason: err.Error()}, err
+		}
+		if outcome.RunRef == "" {
+			outcome.RunRef = runRef
+		}
+		switch outcome.Status {
+		case "completed", "failed", "timed_out", "cancelled":
+			return outcome, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return RunOutcome{RunRef: runRef, Status: "timed_out", Reason: "timeout"}, ctx.Err()
+			}
+			return RunOutcome{RunRef: runRef, Status: "cancelled", Reason: "cancelled"}, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func (p *StdioPlugin) Teardown(ctx context.Context) error {

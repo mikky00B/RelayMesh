@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS tasks_view (
   tainted          INTEGER NOT NULL DEFAULT 0,
   taint_sources    TEXT NOT NULL DEFAULT '[]',
   branch           TEXT,
+  wake_status      TEXT NOT NULL DEFAULT '',
+  wake_run_ref     TEXT NOT NULL DEFAULT '',
+  wake_duration_ms INTEGER NOT NULL DEFAULT 0,
+  wake_summary     TEXT NOT NULL DEFAULT '',
   updated_seq      INTEGER NOT NULL
 );
 
