@@ -8,6 +8,7 @@ import (
 
 	"github.com/mikky00B/RelayMesh/internal/core"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
+	"github.com/mikky00B/RelayMesh/internal/verifier"
 )
 
 // ServerName and ServerVersion identify relayd in MCP handshakes.
@@ -16,8 +17,19 @@ const (
 	ServerVersion = "0.1.0"
 )
 
-// New creates a configured MCP server exposing the 10 core RelayMesh tools.
+// Options configures optional hooks for the MCP server (e.g. deterministic verification checks).
+type Options struct {
+	VerifierChecks []verifier.Check
+	RepoRoot       string
+}
+
+// New creates a configured MCP server exposing all 12 RelayMesh tools.
 func New(store *sqlite.Store) *mcp.Server {
+	return NewWithOptions(store, Options{})
+}
+
+// NewWithOptions creates a configured MCP server with optional verification hooks.
+func NewWithOptions(store *sqlite.Store, opts Options) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    ServerName,
 		Version: ServerVersion,
@@ -26,6 +38,8 @@ func New(store *sqlite.Store) *mcp.Server {
 	registerBriefTool(s, store)
 	registerTaskCreateTool(s, store)
 	registerTaskClaimTool(s, store)
+	registerTaskCompleteTool(s, store, opts)
+	registerTaskFailTool(s, store)
 	registerArtifactReadTool(s, store)
 	registerArtifactPatchTool(s, store)
 	registerLeaseAcquireTool(s, store)
@@ -165,6 +179,99 @@ func registerTaskClaimTool(s *mcp.Server, store *sqlite.Store) {
 			return nil, core.LeaseAcquiredPayload{}, err
 		}
 		return textResult(fmt.Sprintf("Claimed task %s (lease %s, fence %d)", in.TaskID, lease.LeaseID, lease.FencingToken)), lease, nil
+	})
+}
+
+// 11. task_complete
+type TaskCompleteInput struct {
+	WorkspaceID    string             `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	TaskID         string             `json:"task_id" jsonschema:"Task ID to mark completed"`
+	AgentID        string             `json:"agent_id" jsonschema:"Completing agent ID"`
+	Summary        string             `json:"summary" jsonschema:"Concise completion summary"`
+	ArtifactRefs   []core.ArtifactRef `json:"artifact_refs,omitempty" jsonschema:"Optional output artifact references"`
+	IdempotencyKey string             `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+type TaskCompleteOutput struct {
+	TaskID           string   `json:"task_id"`
+	State            string   `json:"state"`
+	UnblockedTaskIDs []string `json:"unblocked_task_ids,omitempty"`
+}
+
+func registerTaskCompleteTool(s *mcp.Server, store *sqlite.Store, opts Options) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "task_complete",
+		Description: "Mark a task completed, run verification hooks if configured, release its lease, and unblock dependent tasks in the DAG.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskCompleteInput) (*mcp.CallToolResult, TaskCompleteOutput, error) {
+		if in.TaskID == "" || in.AgentID == "" || in.Summary == "" {
+			return nil, TaskCompleteOutput{}, fmt.Errorf("task_id, agent_id, and summary are required")
+		}
+		if len(opts.VerifierChecks) > 0 {
+			vRes, err := verifier.RunChecks(ctx, store, in.WorkspaceID, in.TaskID, opts.RepoRoot, opts.VerifierChecks)
+			if err != nil {
+				return nil, TaskCompleteOutput{}, err
+			}
+			if !vRes.Passed {
+				return textResult(fmt.Sprintf("Verification failed for %s: %s (report %s)", in.TaskID, vRes.Summary, vRes.EvidenceArtifactID)),
+					TaskCompleteOutput{TaskID: in.TaskID, State: core.TaskStateFailed}, nil
+			}
+		}
+		if err := store.CompleteTask(ctx, in.WorkspaceID, in.TaskID, in.AgentID, in.Summary, in.ArtifactRefs, in.IdempotencyKey); err != nil {
+			return nil, TaskCompleteOutput{}, err
+		}
+		runnable, _ := store.ListRunnableTasks(ctx, in.WorkspaceID)
+		unblocked := make([]string, 0)
+		for _, t := range runnable {
+			for _, dep := range t.DependsOn {
+				if dep == in.TaskID {
+					unblocked = append(unblocked, t.TaskID)
+					break
+				}
+			}
+		}
+		out := TaskCompleteOutput{TaskID: in.TaskID, State: core.TaskStateCompleted, UnblockedTaskIDs: unblocked}
+		return textResult(fmt.Sprintf("Completed task %s (unblocked %d dependent task(s))", in.TaskID, len(unblocked))), out, nil
+	})
+}
+
+// 12. task_fail
+type TaskFailInput struct {
+	WorkspaceID    string `json:"workspace_id,omitempty" jsonschema:"Workspace ID (defaults to 'default')"`
+	TaskID         string `json:"task_id" jsonschema:"Task ID to mark failed"`
+	AgentID        string `json:"agent_id" jsonschema:"Reporting agent ID"`
+	ErrorCode      string `json:"error_code,omitempty" jsonschema:"Short machine-readable error code (default agent_error)"`
+	Summary        string `json:"summary" jsonschema:"Failure reason and diagnostic summary"`
+	Retryable      bool   `json:"retryable,omitempty" jsonschema:"If true, requeues the task for retry instead of terminal failure"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
+}
+
+type TaskFailOutput struct {
+	TaskID    string `json:"task_id"`
+	State     string `json:"state"`
+	Retryable bool   `json:"retryable"`
+}
+
+func registerTaskFailTool(s *mcp.Server, store *sqlite.Store) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "task_fail",
+		Description: "Mark a task failed (or requeue it when retryable=true), append task.failed, and release its lease.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskFailInput) (*mcp.CallToolResult, TaskFailOutput, error) {
+		if in.TaskID == "" || in.AgentID == "" || in.Summary == "" {
+			return nil, TaskFailOutput{}, fmt.Errorf("task_id, agent_id, and summary are required")
+		}
+		code := in.ErrorCode
+		if code == "" {
+			code = "agent_error"
+		}
+		if err := store.FailTask(ctx, in.WorkspaceID, in.TaskID, in.AgentID, code, in.Summary, in.Retryable, in.IdempotencyKey); err != nil {
+			return nil, TaskFailOutput{}, err
+		}
+		nextState := core.TaskStateFailed
+		if in.Retryable {
+			nextState = core.TaskStateQueued
+		}
+		out := TaskFailOutput{TaskID: in.TaskID, State: nextState, Retryable: in.Retryable}
+		return textResult(fmt.Sprintf("Recorded failure for task %s (state=%s, retryable=%v)", in.TaskID, nextState, in.Retryable)), out, nil
 	})
 }
 

@@ -34,13 +34,13 @@ func TestMultiAgentWorkflowOverMCP(t *testing.T) {
 	}
 	defer cs.Close()
 
-	// Verify all 10 tools are registered.
+	// Verify all 12 tools are registered.
 	listed, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
 	}
-	if len(listed.Tools) != 10 {
-		t.Fatalf("expected 10 MCP tools, got %d", len(listed.Tools))
+	if len(listed.Tools) != 12 {
+		t.Fatalf("expected 12 MCP tools, got %d", len(listed.Tools))
 	}
 
 	call := func(name string, args map[string]any) *mcp.CallToolResult {
@@ -112,4 +112,41 @@ func TestMultiAgentWorkflowOverMCP(t *testing.T) {
 		"body":         "Approved PKCE implementation; ready for tests.",
 		"pin_decision": true,
 	})
+
+	// Create dependent task and verify task_complete unblocks it.
+	call("task_create", map[string]any{
+		"task_id":    "t_deploy",
+		"title":      "Deploy auth",
+		"goal":       "Ship OAuth handler",
+		"depends_on": []string{"t_auth"},
+		"author_id":  "antigravity",
+	})
+	completeRes := call("task_complete", map[string]any{
+		"task_id":  "t_auth",
+		"agent_id": "zcode",
+		"summary":  "PKCE handler implemented and reviewed.",
+	})
+	if !strings.Contains(completeRes.Content[0].(*mcp.TextContent).Text, "unblocked 1") {
+		t.Fatalf("expected task_complete to unblock dependent task, got: %s", completeRes.Content[0].(*mcp.TextContent).Text)
+	}
+
+	// Verify task_fail transitions state (terminal and retryable).
+	failRes := call("task_fail", map[string]any{
+		"task_id":   "t_deploy",
+		"agent_id":  "antigravity",
+		"summary":   "temporary network timeout",
+		"retryable": true,
+	})
+	if !strings.Contains(failRes.Content[0].(*mcp.TextContent).Text, "state=queued") {
+		t.Fatalf("expected retryable task_fail to requeue, got: %s", failRes.Content[0].(*mcp.TextContent).Text)
+	}
+	failTerm := call("task_fail", map[string]any{
+		"task_id":   "t_deploy",
+		"agent_id":  "antigravity",
+		"summary":   "missing credentials",
+		"retryable": false,
+	})
+	if !strings.Contains(failTerm.Content[0].(*mcp.TextContent).Text, "state=failed") {
+		t.Fatalf("expected terminal task_fail to fail, got: %s", failTerm.Content[0].(*mcp.TextContent).Text)
+	}
 }

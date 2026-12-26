@@ -160,8 +160,8 @@ func TestOAuth21PKCEAndProtectedRemoteMCP(t *testing.T) {
 	defer cs.Close()
 
 	tools, err := cs.ListTools(context.Background(), nil)
-	if err != nil || len(tools.Tools) != 10 {
-		t.Fatalf("expected 10 tools over OAuth MCP, got err=%v count=%d", err, len(tools.Tools))
+	if err != nil || len(tools.Tools) != 12 {
+		t.Fatalf("expected 12 tools over OAuth MCP, got err=%v count=%d", err, len(tools.Tools))
 	}
 }
 
@@ -214,8 +214,8 @@ func TestExtraVerifierWorkspaceBearerToken(t *testing.T) {
 	}
 	defer cs.Close()
 	tools, err := cs.ListTools(context.Background(), nil)
-	if err != nil || len(tools.Tools) != 10 {
-		t.Fatalf("expected 10 tools over workspace bearer token, got err=%v count=%d", err, len(tools.Tools))
+	if err != nil || len(tools.Tools) != 12 {
+		t.Fatalf("expected 12 tools over workspace bearer token, got err=%v count=%d", err, len(tools.Tools))
 	}
 }
 
