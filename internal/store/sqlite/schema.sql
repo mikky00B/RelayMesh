@@ -215,3 +215,23 @@ CREATE TABLE IF NOT EXISTS workspace_tokens (
 );
 
 CREATE INDEX IF NOT EXISTS idx_workspace_tokens_ws ON workspace_tokens (workspace_id);
+
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id          TEXT PRIMARY KEY,
+  client_name        TEXT NOT NULL DEFAULT '',
+  redirect_uris_json TEXT NOT NULL,
+  created_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+  token_hash  TEXT PRIMARY KEY,
+  token_kind  TEXT NOT NULL,
+  client_id   TEXT NOT NULL,
+  user_id     TEXT NOT NULL,
+  resource    TEXT NOT NULL,
+  scopes_json TEXT NOT NULL,
+  expires_at  TEXT NOT NULL,
+  created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens (client_id);

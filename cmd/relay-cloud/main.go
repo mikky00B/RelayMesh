@@ -266,6 +266,7 @@ func main() {
 				ResourceURL:  strings.TrimRight(publicURL, "/") + "/mcp",
 				ResourceName: "RelayMesh Cloud MCP",
 				Scopes:       []string{"mcp:tools"},
+				Store:        uiStore,
 				ExtraVerifier: func(vCtx context.Context, token string) (*auth.TokenInfo, error) {
 					if uiStore == nil || !strings.HasPrefix(token, "rmtk_") {
 						return nil, auth.ErrInvalidToken

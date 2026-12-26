@@ -219,6 +219,159 @@ func TestExtraVerifierWorkspaceBearerToken(t *testing.T) {
 	}
 }
 
+func TestOAuthPersistenceAcrossRestartAndRefreshToken(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "oauth_persist.db"), "oauth-persist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mcpSrv := mcpserver.New(store)
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+		return mcpSrv
+	}, &mcp.StreamableHTTPOptions{Stateless: true})
+
+	// Server #1: register client and run PKCE authorization_code flow.
+	mux1 := http.NewServeMux()
+	srv1 := httptest.NewServer(mux1)
+	defer srv1.Close()
+
+	oauth1 := NewOAuthServer(OAuthConfig{
+		IssuerURL:   srv1.URL,
+		ResourceURL: srv1.URL + "/mcp",
+		Scopes:      []string{"mcp:tools"},
+		TokenTTL:    10 * time.Minute,
+		Store:       store,
+	})
+	oauth1.Mount(mux1, mcpHandler)
+
+	regRes, err := http.Post(srv1.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"chatgpt-web","redirect_uris":["https://chatgpt.com/oauth/callback"]}`))
+	if err != nil || regRes.StatusCode != http.StatusCreated {
+		t.Fatalf("register failed: %d %v", regRes.StatusCode, err)
+	}
+	var regOut struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(regRes.Body).Decode(&regOut)
+	regRes.Body.Close()
+
+	verifier := "persist-pkce-verifier-1234567890"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	noRedirect := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	authRes, err := noRedirect.Get(srv1.URL + "/oauth/authorize?" + url.Values{
+		"client_id":             {regOut.ClientID},
+		"redirect_uri":          {"https://chatgpt.com/oauth/callback"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {srv1.URL + "/mcp"},
+	}.Encode())
+	if err != nil || authRes.StatusCode != http.StatusFound {
+		t.Fatalf("authorize failed: %d %v", authRes.StatusCode, err)
+	}
+	loc, _ := url.Parse(authRes.Header.Get("Location"))
+	code := loc.Query().Get("code")
+	authRes.Body.Close()
+
+	tokRes, err := http.PostForm(srv1.URL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"client_id":     {regOut.ClientID},
+		"redirect_uri":  {"https://chatgpt.com/oauth/callback"},
+		"code_verifier": {verifier},
+		"resource":      {srv1.URL + "/mcp"},
+	})
+	if err != nil || tokRes.StatusCode != http.StatusOK {
+		t.Fatalf("token exchange failed: %d %v", tokRes.StatusCode, err)
+	}
+	var tokOut struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.NewDecoder(tokRes.Body).Decode(&tokOut)
+	tokRes.Body.Close()
+	if tokOut.AccessToken == "" || tokOut.RefreshToken == "" {
+		t.Fatalf("expected access_token and refresh_token, got %+v", tokOut)
+	}
+
+	// Server #2: brand-new OAuthServer instance backed by same SQLite DB (simulating deploy/restart).
+	mux2 := http.NewServeMux()
+	srv2 := httptest.NewServer(mux2)
+	defer srv2.Close()
+
+	oauth2 := NewOAuthServer(OAuthConfig{
+		IssuerURL:   srv2.URL,
+		ResourceURL: srv1.URL + "/mcp", // matches original resource audience
+		Scopes:      []string{"mcp:tools"},
+		TokenTTL:    10 * time.Minute,
+		Store:       store,
+	})
+	oauth2.Mount(mux2, mcpHandler)
+
+	// 1. Original access_token still works after restart!
+	connectWith := func(tok string) error {
+		hc := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				req.Header.Set("Authorization", "Bearer "+tok)
+				return http.DefaultTransport.RoundTrip(req)
+			}),
+		}
+		mc := mcp.NewClient(&mcp.Implementation{Name: "persist-test", Version: "1.0.0"}, nil)
+		cs, err := mc.Connect(context.Background(), &mcp.StreamableClientTransport{
+			Endpoint:   srv2.URL + "/mcp",
+			HTTPClient: hc,
+		}, nil)
+		if err != nil {
+			return err
+		}
+		defer cs.Close()
+		tools, err := cs.ListTools(context.Background(), nil)
+		if err != nil || len(tools.Tools) != 12 {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+
+	if err := connectWith(tokOut.AccessToken); err != nil {
+		t.Fatalf("persisted access_token failed after restart: %v", err)
+	}
+
+	// 2. Refresh token rotates cleanly on Server #2.
+	refRes, err := http.PostForm(srv2.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tokOut.RefreshToken},
+		"client_id":     {regOut.ClientID},
+	})
+	if err != nil || refRes.StatusCode != http.StatusOK {
+		t.Fatalf("refresh_token failed: %d %v", refRes.StatusCode, err)
+	}
+	var refOut struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.NewDecoder(refRes.Body).Decode(&refOut)
+	refRes.Body.Close()
+	if refOut.AccessToken == "" || refOut.RefreshToken == "" || refOut.RefreshToken == tokOut.RefreshToken {
+		t.Fatalf("expected rotated refresh_token, got %+v", refOut)
+	}
+
+	if err := connectWith(refOut.AccessToken); err != nil {
+		t.Fatalf("refreshed access_token failed: %v", err)
+	}
+
+	// 3. Reusing old rotated refresh token must fail with 400.
+	reuseRes, err := http.PostForm(srv2.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tokOut.RefreshToken},
+		"client_id":     {regOut.ClientID},
+	})
+	if err != nil || reuseRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 reusing rotated refresh token, got %d %v", reuseRes.StatusCode, err)
+	}
+	reuseRes.Body.Close()
+}
+
 type roundTripFunc func(req *http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
