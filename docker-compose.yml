@@ -26,6 +26,10 @@ services:
       DATABASE_URL: postgres://relaymesh:${POSTGRES_PASSWORD:-relaymesh-dev-password}@postgres:5432/relaymesh?sslmode=disable
       RELAYCLOUD_API_KEY: ${RELAYCLOUD_API_KEY:-}
       RELAYCLOUD_UI_PASSWORD: ${RELAYCLOUD_UI_PASSWORD:-}
+      RELAYCLOUD_AUTH_SECRET: ${RELAYCLOUD_AUTH_SECRET:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RELAYCLOUD_EMAIL_FROM: ${RELAYCLOUD_EMAIL_FROM:-RelayMesh <auth@relaymesh.local>}
+      RELAYCLOUD_ADMIN_EMAIL: ${RELAYCLOUD_ADMIN_EMAIL:-}
       RELAYCLOUD_SEED_DEMO: ${RELAYCLOUD_SEED_DEMO:-false}
       RELAYCLOUD_DEVICE_PUBKEYS: ${RELAYCLOUD_DEVICE_PUBKEYS:-}
       RELAYCLOUD_SLACK_WEBHOOK: ${RELAYCLOUD_SLACK_WEBHOOK:-}
@@ -34,11 +38,14 @@ services:
       RELAYCLOUD_TELEGRAM_CHAT_ID: ${RELAYCLOUD_TELEGRAM_CHAT_ID:-}
       RELAYCLOUD_WEBHOOK_URL: ${RELAYCLOUD_WEBHOOK_URL:-}
       RELAYCLOUD_WEBHOOK_SECRET: ${RELAYCLOUD_WEBHOOK_SECRET:-}
+    volumes:
+      - relaydata:/data
     command:
       - serve
       - --addr=:8080
       - --public-url=${RELAYCLOUD_PUBLIC_URL:-http://127.0.0.1:8080}
-      - --db=/tmp/relay-cloud-mirror.db
+      - --db=/data/relay-cloud.db
 
 volumes:
   pgdata:
+  relaydata:

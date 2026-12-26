@@ -191,7 +191,9 @@ export function LandingPage({ onNavigate, authStatus }: Props) {
                 className="rm-btn inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-[#111114] px-4 py-2.5 text-sm font-medium text-zinc-100 hover:bg-[#18181b] cursor-pointer"
               >
                 <Lock className="h-3.5 w-3.5 text-zinc-400" />
-                Open Mission Control
+                {authStatus?.email_auth_enabled && !authStatus?.authenticated
+                  ? 'Create Free Workspace'
+                  : 'Open Mission Control'}
               </button>
               <button
                 type="button"

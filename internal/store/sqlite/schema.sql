@@ -144,3 +144,34 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
   updated_at      TEXT NOT NULL,
   PRIMARY KEY (peer_id, workspace_id)
 );
+
+CREATE TABLE IF NOT EXISTS users (
+  user_id       TEXT PRIMARY KEY,
+  email         TEXT NOT NULL UNIQUE,
+  display_name  TEXT NOT NULL DEFAULT '',
+  role          TEXT NOT NULL DEFAULT 'member',
+  created_at    TEXT NOT NULL,
+  last_login_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_workspaces (
+  workspace_id  TEXT PRIMARY KEY,
+  owner_user_id TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  created_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_workspaces_owner ON user_workspaces (owner_user_id);
+
+CREATE TABLE IF NOT EXISTS auth_challenges (
+  challenge_id     TEXT PRIMARY KEY,
+  email            TEXT NOT NULL,
+  otp_hash         TEXT NOT NULL,
+  magic_token_hash TEXT NOT NULL UNIQUE,
+  expires_at       TEXT NOT NULL,
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  consumed_at      TEXT,
+  created_at       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_challenges_email ON auth_challenges (email, created_at);

@@ -1,4 +1,4 @@
-import type { ArtifactVersion, AuthStatus, OverviewResponse } from './types';
+import type { ArtifactVersion, AuthStatus, OverviewResponse, WorkspaceItem } from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -25,12 +25,38 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
   return res.json();
 }
 
-export async function loginOperator(password: string): Promise<{ ok: boolean; user: string }> {
+export async function loginOperator(password: string): Promise<{ ok: boolean; user: string; role?: string; default_workspace?: string }> {
   const res = await fetch('/api/v1/auth/login', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password }),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function requestAuthCode(email: string): Promise<{ ok: boolean; email: string; expires_in_seconds: number }> {
+  const res = await fetch('/api/v1/auth/request-code', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function verifyAuthCode(payload: {
+  email?: string;
+  code?: string;
+  magic_token?: string;
+}): Promise<{ ok: boolean; user: string; user_id: string; email: string; role: 'admin' | 'member'; default_workspace: string }> {
+  const res = await fetch('/api/v1/auth/verify-code', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
   });
   if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
   return res.json();
@@ -44,11 +70,27 @@ export async function logoutOperator(): Promise<void> {
   if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
 }
 
-export async function fetchWorkspaces(): Promise<string[]> {
+export async function fetchWorkspaces(): Promise<{ workspaces: string[]; workspace_items: WorkspaceItem[] }> {
   const res = await fetch('/api/v1/workspaces', { credentials: 'same-origin' });
-  if (!res.ok) return ['default'];
-  const data = (await res.json()) as { workspaces?: string[] };
-  return data.workspaces && data.workspaces.length > 0 ? data.workspaces : ['default'];
+  if (!res.ok) return { workspaces: ['default'], workspace_items: [{ workspace_id: 'default', name: 'default' }] };
+  const data = (await res.json()) as { workspaces?: string[]; workspace_items?: WorkspaceItem[] };
+  const workspaces = data.workspaces ?? [];
+  const workspace_items =
+    data.workspace_items && data.workspace_items.length > 0
+      ? data.workspace_items
+      : workspaces.map((id) => ({ workspace_id: id, name: id }));
+  return { workspaces, workspace_items };
+}
+
+export async function createWorkspace(name: string): Promise<WorkspaceItem> {
+  const res = await fetch('/api/v1/workspaces', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
 }
 
 export async function seedDemoWorkspace(workspaceId = 'demo'): Promise<{ workspace_id: string; already_seeded: boolean; event_count: number }> {

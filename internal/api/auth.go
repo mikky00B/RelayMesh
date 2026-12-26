@@ -2,35 +2,60 @@ package api
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"math/big"
 	"net"
 	"net/http"
+	"net/mail"
 	"strings"
 	"sync"
 	"time"
+
+	mailpkg "github.com/mikky00B/RelayMesh/internal/mail"
 )
 
 const (
-	sessionCookieName = "relaymesh_session"
-	sessionTTL        = 7 * 24 * time.Hour
-	maxLoginFailures  = 10
-	loginWindow       = 5 * time.Minute
+	sessionCookieName  = "relaymesh_session"
+	sessionTTL         = 7 * 24 * time.Hour
+	authChallengeTTL   = 10 * time.Minute
+	maxOTPAttempts     = 5
+	maxLoginFailures   = 10
+	loginWindow        = 5 * time.Minute
+	maxCodePerIP       = 10
+	maxCodePerEmail    = 5
+	codeRequestWindow  = 10 * time.Minute
 )
 
-// Config controls operator authentication and public read-only demo access.
+// Config controls authentication, email sign-in, and public read-only demo access.
 type Config struct {
 	AuthPassword  string
 	AuthSecret    []byte
 	Mode          string // "local" | "cloud"
 	DemoWorkspace string // defaults to "demo"
+	PublicURL     string
+	AdminEmail    string
+	Mailer        mailpkg.Mailer
 }
 
 type sessionClaims struct {
-	User string `json:"u"`
-	Exp  int64  `json:"exp"`
+	UserID string `json:"uid,omitempty"`
+	User   string `json:"u"`
+	Email  string `json:"em,omitempty"`
+	Role   string `json:"r,omitempty"`
+	Exp    int64  `json:"exp"`
+}
+
+type sessionPrincipal struct {
+	UserID string
+	User   string
+	Email  string
+	Role   string // "admin" | "member"
 }
 
 type loginLimiter struct {
@@ -68,14 +93,75 @@ func (l *loginLimiter) clear(ip string) {
 	delete(l.attempts, ip)
 }
 
+type codeLimiter struct {
+	mu          sync.Mutex
+	byIP        map[string][]time.Time
+	byEmail     map[string][]time.Time
+	maxPerIP    int
+	maxPerEmail int
+	window      time.Duration
+}
+
+func newCodeLimiter() *codeLimiter {
+	return &codeLimiter{
+		byIP:        make(map[string][]time.Time),
+		byEmail:     make(map[string][]time.Time),
+		maxPerIP:    maxCodePerIP,
+		maxPerEmail: maxCodePerEmail,
+		window:      codeRequestWindow,
+	}
+}
+
+func (c *codeLimiter) allow(ip, email string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-c.window)
+
+	prune := func(m map[string][]time.Time, key string) []time.Time {
+		kept := m[key][:0]
+		for _, ts := range m[key] {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		m[key] = kept
+		return kept
+	}
+
+	ipHits := prune(c.byIP, ip)
+	emailHits := prune(c.byEmail, email)
+	if len(ipHits) >= c.maxPerIP || len(emailHits) >= c.maxPerEmail {
+		return false
+	}
+	c.byIP[ip] = append(ipHits, now)
+	c.byEmail[email] = append(emailHits, now)
+	return true
+}
+
 func (h *Handler) authEnabled() bool {
+	return h.cfg.AuthPassword != "" || h.cfg.Mailer != nil
+}
+
+func (h *Handler) emailAuthEnabled() bool {
+	return h.cfg.Mailer != nil
+}
+
+func (h *Handler) passwordAuthEnabled() bool {
 	return h.cfg.AuthPassword != ""
 }
 
-func (h *Handler) signSession(user string, ttl time.Duration) string {
+func (h *Handler) signSession(p sessionPrincipal, ttl time.Duration) string {
+	role := p.Role
+	if role == "" {
+		role = "member"
+	}
 	raw, _ := json.Marshal(sessionClaims{
-		User: user,
-		Exp:  time.Now().UTC().Add(ttl).Unix(),
+		UserID: p.UserID,
+		User:   p.User,
+		Email:  p.Email,
+		Role:   role,
+		Exp:    time.Now().UTC().Add(ttl).Unix(),
 	})
 	enc := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, h.secret)
@@ -84,34 +170,52 @@ func (h *Handler) signSession(user string, ttl time.Duration) string {
 	return "rm_sess_" + enc + "." + sig
 }
 
-func (h *Handler) verifySession(val string) (string, bool) {
+func (h *Handler) verifySession(val string) (sessionPrincipal, bool) {
 	if !strings.HasPrefix(val, "rm_sess_") {
-		return "", false
+		return sessionPrincipal{}, false
 	}
 	body := strings.TrimPrefix(val, "rm_sess_")
 	parts := strings.Split(body, ".")
 	if len(parts) != 2 {
-		return "", false
+		return sessionPrincipal{}, false
 	}
 	mac := hmac.New(sha256.New, h.secret)
 	mac.Write([]byte(parts[0]))
 	expected := mac.Sum(nil)
 	got, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil || !hmac.Equal(got, expected) {
-		return "", false
+		return sessionPrincipal{}, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", false
+		return sessionPrincipal{}, false
 	}
 	var claims sessionClaims
 	if err := json.Unmarshal(raw, &claims); err != nil {
-		return "", false
+		return sessionPrincipal{}, false
 	}
 	if time.Now().UTC().Unix() > claims.Exp {
-		return "", false
+		return sessionPrincipal{}, false
 	}
-	return claims.User, true
+	role := claims.Role
+	userID := claims.UserID
+	// Preserve backward compatibility for legacy operator password cookies.
+	if role == "" {
+		if claims.User == "operator" {
+			role = "admin"
+			if userID == "" {
+				userID = "operator"
+			}
+		} else {
+			role = "member"
+		}
+	}
+	return sessionPrincipal{
+		UserID: userID,
+		User:   claims.User,
+		Email:  claims.Email,
+		Role:   role,
+	}, true
 }
 
 func (h *Handler) checkPassword(candidate string) bool {
@@ -121,51 +225,146 @@ func (h *Handler) checkPassword(candidate string) bool {
 	return subtle.ConstantTimeCompare([]byte(candidate), []byte(h.cfg.AuthPassword)) == 1
 }
 
-func (h *Handler) requestUser(r *http.Request) (string, bool) {
+func (h *Handler) requestPrincipal(r *http.Request) (sessionPrincipal, bool) {
 	if !h.authEnabled() {
-		return "local", true
+		return sessionPrincipal{UserID: "local", User: "local", Role: "admin"}, true
 	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		if user, ok := h.verifySession(c.Value); ok {
-			return user, true
+		if p, ok := h.verifySession(c.Value); ok {
+			return p, true
 		}
 	}
 	if authHdr := r.Header.Get("Authorization"); strings.HasPrefix(authHdr, "Bearer ") {
 		token := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
 		if h.checkPassword(token) {
-			return "operator", true
+			return sessionPrincipal{UserID: "operator", User: "operator", Role: "admin"}, true
 		}
 	}
-	return "", false
+	return sessionPrincipal{}, false
 }
 
-func (h *Handler) isPublicDemoRead(r *http.Request) bool {
-	if r.Method != http.MethodGet {
-		return false
-	}
-	return r.URL.Query().Get("workspace") == h.cfg.DemoWorkspace
+func (h *Handler) setSessionCookie(w http.ResponseWriter, r *http.Request, p sessionPrincipal) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    h.signSession(p, sessionTTL),
+		Path:     "/",
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPS(r),
+	})
 }
 
-func (h *Handler) allowRead(w http.ResponseWriter, r *http.Request) bool {
-	if !h.authEnabled() || h.isPublicDemoRead(r) {
-		return true
+func (h *Handler) allowReadWorkspace(w http.ResponseWriter, r *http.Request, ws string) (sessionPrincipal, bool) {
+	if ws == "" {
+		ws = "default"
 	}
-	if _, ok := h.requestUser(r); ok {
-		return true
-	}
-	writeErr(w, http.StatusUnauthorized, "authentication required")
-	return false
-}
-
-func (h *Handler) allowWrite(w http.ResponseWriter, r *http.Request) bool {
 	if !h.authEnabled() {
-		return true
+		return sessionPrincipal{UserID: "local", User: "local", Role: "admin"}, true
 	}
-	if _, ok := h.requestUser(r); ok {
-		return true
+	if r.Method == http.MethodGet && ws == h.cfg.DemoWorkspace {
+		if p, ok := h.requestPrincipal(r); ok {
+			return p, true
+		}
+		return sessionPrincipal{}, true
 	}
-	writeErr(w, http.StatusUnauthorized, "authentication required")
-	return false
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return sessionPrincipal{}, false
+	}
+	if p.Role == "admin" {
+		return p, true
+	}
+	owned, err := h.store.IsWorkspaceOwnedBy(r.Context(), ws, p.UserID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return sessionPrincipal{}, false
+	}
+	if !owned {
+		writeErr(w, http.StatusForbidden, "workspace access denied")
+		return sessionPrincipal{}, false
+	}
+	return p, true
+}
+
+func (h *Handler) allowWriteWorkspace(w http.ResponseWriter, r *http.Request, ws string) (sessionPrincipal, bool) {
+	if ws == "" {
+		ws = "default"
+	}
+	if !h.authEnabled() {
+		return sessionPrincipal{UserID: "local", User: "local", Role: "admin"}, true
+	}
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return sessionPrincipal{}, false
+	}
+	if p.Role == "admin" {
+		return p, true
+	}
+	if ws == h.cfg.DemoWorkspace {
+		writeErr(w, http.StatusForbidden, "demo workspace is read-only")
+		return sessionPrincipal{}, false
+	}
+	owned, err := h.store.IsWorkspaceOwnedBy(r.Context(), ws, p.UserID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return sessionPrincipal{}, false
+	}
+	if !owned {
+		writeErr(w, http.StatusForbidden, "workspace access denied")
+		return sessionPrincipal{}, false
+	}
+	return p, true
+}
+
+func (h *Handler) magicLinkBaseURL(r *http.Request) string {
+	if h.cfg.PublicURL != "" {
+		return strings.TrimRight(h.cfg.PublicURL, "/")
+	}
+	scheme := "http"
+	if isHTTPS(r) {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+func generateOTP() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+func generateMagicToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func hashToken(v string) string {
+	sum := sha256.Sum256([]byte(v))
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeAndValidateEmail(raw string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || len(trimmed) > 254 {
+		return "", false
+	}
+	addr, err := mail.ParseAddress(trimmed)
+	if err != nil || strings.ToLower(addr.Address) != trimmed || !strings.Contains(trimmed, "@") {
+		return "", false
+	}
+	parts := strings.Split(trimmed, "@")
+	if len(parts) != 2 || parts[0] == "" || !strings.Contains(parts[1], ".") {
+		return "", false
+	}
+	return trimmed, true
 }
 
 func clientIP(r *http.Request) string {

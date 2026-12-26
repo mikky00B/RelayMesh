@@ -3,8 +3,11 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mikky00B/RelayMesh/internal/adapter"
@@ -15,11 +18,20 @@ import (
 
 // Handler exposes RelayMesh's Mission Control REST + SSE API under /api/v1/*.
 type Handler struct {
-	store   *sqlite.Store
-	reg     *adapter.Registry
-	cfg     Config
-	secret  []byte
-	limiter *loginLimiter
+	store       *sqlite.Store
+	reg         *adapter.Registry
+	cfg         Config
+	secret      []byte
+	limiter     *loginLimiter
+	codeLimiter *codeLimiter
+}
+
+// WorkspaceItem represents a workspace entry returned to the Mission Control UI.
+type WorkspaceItem struct {
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	ReadOnly    bool   `json:"readonly,omitempty"`
+	CreatedAt   string `json:"created_at,omitempty"`
 }
 
 // New constructs a Mission Control API Handler with default local settings.
@@ -27,7 +39,7 @@ func New(store *sqlite.Store, reg *adapter.Registry) *Handler {
 	return NewWithConfig(store, reg, Config{Mode: "local", DemoWorkspace: "demo"})
 }
 
-// NewWithConfig constructs a Mission Control API Handler with optional operator authentication.
+// NewWithConfig constructs a Mission Control API Handler with optional authentication and mailer.
 func NewWithConfig(store *sqlite.Store, reg *adapter.Registry, cfg Config) *Handler {
 	if cfg.Mode == "" {
 		cfg.Mode = "local"
@@ -36,11 +48,12 @@ func NewWithConfig(store *sqlite.Store, reg *adapter.Registry, cfg Config) *Hand
 		cfg.DemoWorkspace = "demo"
 	}
 	return &Handler{
-		store:   store,
-		reg:     reg,
-		cfg:     cfg,
-		secret:  deriveSecret(cfg),
-		limiter: newLoginLimiter(),
+		store:       store,
+		reg:         reg,
+		cfg:         cfg,
+		secret:      deriveSecret(cfg),
+		limiter:     newLoginLimiter(),
+		codeLimiter: newCodeLimiter(),
 	}
 }
 
@@ -48,8 +61,11 @@ func NewWithConfig(store *sqlite.Store, reg *adapter.Registry, cfg Config) *Hand
 func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/auth/status", h.handleAuthStatus)
 	mux.HandleFunc("POST /api/v1/auth/login", h.handleAuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/request-code", h.handleAuthRequestCode)
+	mux.HandleFunc("POST /api/v1/auth/verify-code", h.handleAuthVerifyCode)
 	mux.HandleFunc("POST /api/v1/auth/logout", h.handleAuthLogout)
 	mux.HandleFunc("GET /api/v1/workspaces", h.handleWorkspaces)
+	mux.HandleFunc("POST /api/v1/workspaces", h.handleCreateWorkspace)
 	mux.HandleFunc("POST /api/v1/demo/seed", h.handleSeedDemo)
 
 	mux.HandleFunc("GET /api/v1/overview", h.handleOverview)
@@ -63,19 +79,37 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 }
 
 func (h *Handler) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
-	user, authed := h.requestUser(r)
+	p, authed := h.requestPrincipal(r)
+	defaultWS := "default"
+	if authed && p.Role == "member" && p.UserID != "" {
+		if items, err := h.store.ListUserWorkspaces(r.Context(), p.UserID); err == nil && len(items) > 0 {
+			defaultWS = items[0].WorkspaceID
+		} else {
+			defaultWS = ""
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"auth_enabled":   h.authEnabled(),
-		"authenticated":  authed,
-		"user":           user,
-		"mode":           h.cfg.Mode,
-		"demo_workspace": h.cfg.DemoWorkspace,
+		"auth_enabled":          h.authEnabled(),
+		"email_auth_enabled":    h.emailAuthEnabled(),
+		"password_auth_enabled": h.passwordAuthEnabled(),
+		"authenticated":         authed,
+		"user":                  p.User,
+		"user_id":               p.UserID,
+		"email":                 p.Email,
+		"role":                  p.Role,
+		"default_workspace":     defaultWS,
+		"mode":                  h.cfg.Mode,
+		"demo_workspace":        h.cfg.DemoWorkspace,
 	})
 }
 
 func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if !h.authEnabled() {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": "local"})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": "local", "role": "admin", "default_workspace": "default"})
+		return
+	}
+	if !h.passwordAuthEnabled() {
+		writeErr(w, http.StatusBadRequest, "password sign-in is disabled; use email sign-in")
 		return
 	}
 	ip := clientIP(r)
@@ -96,16 +130,140 @@ func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.limiter.clear(ip)
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    h.signSession("operator", sessionTTL),
-		Path:     "/",
-		MaxAge:   int(sessionTTL.Seconds()),
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   isHTTPS(r),
+	p := sessionPrincipal{UserID: "operator", User: "operator", Role: "admin"}
+	h.setSessionCookie(w, r, p)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"user":              p.User,
+		"user_id":           p.UserID,
+		"role":              p.Role,
+		"default_workspace": "default",
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": "operator"})
+}
+
+func (h *Handler) handleAuthRequestCode(w http.ResponseWriter, r *http.Request) {
+	if !h.emailAuthEnabled() {
+		writeErr(w, http.StatusBadRequest, "email sign-in is not configured")
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	email, ok := normalizeAndValidateEmail(req.Email)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "please enter a valid email address")
+		return
+	}
+	ip := clientIP(r)
+	if !h.codeLimiter.allow(ip, email) {
+		writeErr(w, http.StatusTooManyRequests, "too many sign-in code requests; please wait a few minutes")
+		return
+	}
+	code, err := generateOTP()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to generate verification code")
+		return
+	}
+	magicToken, err := generateMagicToken()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to generate magic link")
+		return
+	}
+	if _, err := h.store.CreateAuthChallenge(r.Context(), email, hashToken(code), hashToken(magicToken), authChallengeTTL); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	magicURL := h.magicLinkBaseURL(r) + "/app?magic=" + url.QueryEscape(magicToken)
+	if err := h.cfg.Mailer.SendAuthCode(r.Context(), email, code, magicURL, authChallengeTTL); err != nil {
+		slog.Warn("failed to send auth code email", "email", email, "err", err)
+		writeErr(w, http.StatusBadGateway, "failed to send sign-in email: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"email":              email,
+		"expires_in_seconds": int(authChallengeTTL.Seconds()),
+	})
+}
+
+func (h *Handler) handleAuthVerifyCode(w http.ResponseWriter, r *http.Request) {
+	if !h.emailAuthEnabled() {
+		writeErr(w, http.StatusBadRequest, "email sign-in is not configured")
+		return
+	}
+	ip := clientIP(r)
+	if h.limiter.isBlocked(ip) {
+		writeErr(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
+		return
+	}
+	var req struct {
+		Email      string `json:"email"`
+		Code       string `json:"code"`
+		MagicToken string `json:"magic_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	var verifiedEmail string
+	if tok := strings.TrimSpace(req.MagicToken); tok != "" {
+		email, ok, err := h.store.VerifyMagicChallenge(r.Context(), hashToken(tok))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !ok {
+			h.limiter.recordFailure(ip)
+			writeErr(w, http.StatusUnauthorized, "invalid or expired magic link")
+			return
+		}
+		verifiedEmail = email
+	} else {
+		email, ok := normalizeAndValidateEmail(req.Email)
+		code := strings.TrimSpace(req.Code)
+		if !ok || len(code) != 6 {
+			writeErr(w, http.StatusBadRequest, "valid email and 6-digit code are required")
+			return
+		}
+		valid, err := h.store.VerifyOTPChallenge(r.Context(), email, hashToken(code), maxOTPAttempts)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !valid {
+			h.limiter.recordFailure(ip)
+			writeErr(w, http.StatusUnauthorized, "invalid or expired verification code")
+			return
+		}
+		verifiedEmail = email
+	}
+
+	h.limiter.clear(ip)
+	user, ws, err := h.store.UpsertUserAndEnsureWorkspace(r.Context(), verifiedEmail, h.cfg.AdminEmail)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	p := sessionPrincipal{
+		UserID: user.UserID,
+		User:   user.DisplayName,
+		Email:  user.Email,
+		Role:   user.Role,
+	}
+	h.setSessionCookie(w, r, p)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"user":              p.User,
+		"user_id":           p.UserID,
+		"email":             p.Email,
+		"role":              p.Role,
+		"default_workspace": ws.WorkspaceID,
+	})
 }
 
 func (h *Handler) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -123,8 +281,33 @@ func (h *Handler) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 	if h.authEnabled() {
-		if _, ok := h.requestUser(r); !ok {
-			writeJSON(w, http.StatusOK, map[string]any{"workspaces": []string{h.cfg.DemoWorkspace}})
+		p, ok := h.requestPrincipal(r)
+		if !ok {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"workspaces": []string{h.cfg.DemoWorkspace},
+				"workspace_items": []WorkspaceItem{
+					{WorkspaceID: h.cfg.DemoWorkspace, Name: "Live Demo", ReadOnly: true},
+				},
+			})
+			return
+		}
+		if p.Role == "member" {
+			records, err := h.store.ListUserWorkspaces(r.Context(), p.UserID)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			ids := make([]string, 0, len(records))
+			items := make([]WorkspaceItem, 0, len(records))
+			for _, rec := range records {
+				ids = append(ids, rec.WorkspaceID)
+				items = append(items, WorkspaceItem{
+					WorkspaceID: rec.WorkspaceID,
+					Name:        rec.Name,
+					CreatedAt:   rec.CreatedAt,
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"workspaces": ids, "workspace_items": items})
 			return
 		}
 	}
@@ -133,12 +316,48 @@ func (h *Handler) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"workspaces": ws})
+	items := make([]WorkspaceItem, 0, len(ws))
+	for _, id := range ws {
+		items = append(items, WorkspaceItem{WorkspaceID: id, Name: id})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspaces": ws, "workspace_items": items})
+}
+
+func (h *Handler) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
+	if !h.authEnabled() {
+		writeErr(w, http.StatusBadRequest, "workspace creation requires authentication")
+		return
+	}
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rec, err := h.store.CreateUserWorkspace(r.Context(), p.UserID, req.Name)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, WorkspaceItem{
+		WorkspaceID: rec.WorkspaceID,
+		Name:        rec.Name,
+		CreatedAt:   rec.CreatedAt,
+	})
 }
 
 func (h *Handler) handleSeedDemo(w http.ResponseWriter, r *http.Request) {
-	if !h.allowWrite(w, r) {
-		return
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
 	}
 	var req struct {
 		WorkspaceID string `json:"workspace_id"`
@@ -147,6 +366,9 @@ func (h *Handler) handleSeedDemo(w http.ResponseWriter, r *http.Request) {
 	ws := req.WorkspaceID
 	if ws == "" {
 		ws = h.cfg.DemoWorkspace
+	}
+	if _, ok := h.allowWriteWorkspace(w, r, ws); !ok {
+		return
 	}
 	res, err := demo.Seed(r.Context(), h.store, ws)
 	if err != nil {
@@ -157,11 +379,11 @@ func (h *Handler) handleSeedDemo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
-	if !h.allowRead(w, r) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
 		return
 	}
 	ctx := r.Context()
-	ws := wsParam(r)
 	stats, _ := h.store.WorkspaceStats(ctx, ws)
 	tasks, _ := h.store.ListTasks(ctx, ws)
 	artifacts, _ := h.store.ListArtifacts(ctx, ws)
@@ -191,10 +413,10 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if !h.allowRead(w, r) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
 		return
 	}
-	ws := wsParam(r)
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 500 {
@@ -209,10 +431,10 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleArtifactVersions(w http.ResponseWriter, r *http.Request) {
-	if !h.allowRead(w, r) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
 		return
 	}
-	ws := wsParam(r)
 	versions, err := h.store.ListArtifactVersions(r.Context(), ws, r.PathValue("artifact_id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
@@ -222,10 +444,11 @@ func (h *Handler) handleArtifactVersions(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) handleTaint(w http.ResponseWriter, r *http.Request) {
-	if !h.allowRead(w, r) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
 		return
 	}
-	edges, err := h.store.ListTaintLineage(r.Context(), wsParam(r))
+	edges, err := h.store.ListTaintLineage(r.Context(), ws)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -234,8 +457,11 @@ func (h *Handler) handleTaint(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
-	if !h.allowWrite(w, r) {
-		return
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
 	}
 	var req struct {
 		WorkspaceID    string   `json:"workspace_id"`
@@ -251,6 +477,13 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
 	if req.Title == "" || req.Goal == "" {
 		writeErr(w, http.StatusBadRequest, "title and goal are required")
 		return
@@ -261,7 +494,11 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	author := req.AuthorID
 	if author == "" {
-		author = "human:ui"
+		if p.Email != "" {
+			author = p.Email
+		} else {
+			author = "human:ui"
+		}
 	}
 	env, taskID, err := h.store.CreateTask(r.Context(), sqlite.CreateTaskParams{
 		WorkspaceID: req.WorkspaceID,
@@ -282,8 +519,11 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleForkTask(w http.ResponseWriter, r *http.Request) {
-	if !h.allowWrite(w, r) {
-		return
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
 	}
 	var req struct {
 		WorkspaceID string   `json:"workspace_id"`
@@ -295,11 +535,22 @@ func (h *Handler) handleForkTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
 	if req.Mode == "" {
 		req.Mode = "debate"
 	}
+	author := "human:ui"
+	if p.Email != "" {
+		author = p.Email
+	}
 	ids, err := h.store.ForkTask(r.Context(), req.WorkspaceID, r.PathValue("task_id"), req.Mode, req.Agents, req.FromSeq, core.Actor{
-		Kind: core.ActorHuman, ID: "human:ui", TrustTier: core.TrustT1Sandboxed,
+		Kind: core.ActorHuman, ID: author, TrustTier: core.TrustT1Sandboxed,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -309,8 +560,11 @@ func (h *Handler) handleForkTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleResolveGate(w http.ResponseWriter, r *http.Request) {
-	if !h.allowWrite(w, r) {
-		return
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
 	}
 	var req struct {
 		WorkspaceID string `json:"workspace_id"`
@@ -322,11 +576,22 @@ func (h *Handler) handleResolveGate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
 	if req.Decision == "" {
 		req.Decision = "approve"
 	}
 	if req.ResolvedBy == "" {
-		req.ResolvedBy = "human:ui"
+		if p.Email != "" {
+			req.ResolvedBy = p.Email
+		} else {
+			req.ResolvedBy = "human:ui"
+		}
 	}
 	if err := h.store.ResolveGate(r.Context(), req.WorkspaceID, r.PathValue("gate_id"), req.ResolvedBy, req.Decision, req.Note, ""); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -336,7 +601,8 @@ func (h *Handler) handleResolveGate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {
-	if !h.allowRead(w, r) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -344,7 +610,6 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
-	ws := wsParam(r)
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
 
 	w.Header().Set("Content-Type", "text/event-stream")

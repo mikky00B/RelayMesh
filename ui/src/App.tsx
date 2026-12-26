@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Eye,
   FileDiff,
+  FolderPlus,
   GitBranch,
   History,
   LogOut,
@@ -14,6 +15,7 @@ import {
 import {
   ApiError,
   createTask,
+  createWorkspace,
   fetchAuthStatus,
   fetchOverview,
   fetchWorkspaces,
@@ -28,7 +30,7 @@ import { GateInbox } from './components/GateInbox';
 import { LandingPage } from './components/LandingPage';
 import { LoginView } from './components/LoginView';
 import { TaskDAG } from './components/TaskDAG';
-import type { AuthStatus, OverviewResponse } from './types';
+import type { AuthStatus, OverviewResponse, WorkspaceItem } from './types';
 
 type TabKey = 'dag' | 'gates' | 'artifacts' | 'timeline';
 
@@ -38,6 +40,14 @@ function normalizeRoute(pathname: string): '/' | '/demo' | '/app' {
   if (pathname.startsWith('/demo')) return '/demo';
   if (pathname.startsWith('/app')) return '/app';
   return '/';
+}
+
+function readMagicParam(): string {
+  try {
+    return new URLSearchParams(window.location.search).get('magic') || '';
+  } catch {
+    return '';
+  }
 }
 
 function RelayMeshMark() {
@@ -55,12 +65,13 @@ function RelayMeshMark() {
 
 export default function App() {
   const [route, setRoute] = useState<'/' | '/demo' | '/app'>(() => normalizeRoute(window.location.pathname));
+  const [initialMagicToken, setInitialMagicToken] = useState<string>(() => readMagicParam());
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authLoaded, setAuthLoaded] = useState(false);
 
-  const [workspaces, setWorkspaces] = useState<string[]>(['default']);
+  const [workspaceItems, setWorkspaceItems] = useState<WorkspaceItem[]>([]);
   const [workspace, setWorkspace] = useState<string>(() =>
-    normalizeRoute(window.location.pathname) === '/demo' ? 'demo' : 'default'
+    normalizeRoute(window.location.pathname) === '/demo' ? 'demo' : ''
   );
   const [tab, setTab] = useState<TabKey>('dag');
   const [data, setData] = useState<OverviewResponse | null>(null);
@@ -75,7 +86,11 @@ export default function App() {
   const [maxCost, setMaxCost] = useState('2.50');
   const [submitting, setSubmitting] = useState(false);
 
+  const [newWsName, setNewWsName] = useState('');
+  const [creatingWs, setCreatingWs] = useState(false);
+
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const wsDialogRef = useRef<HTMLDialogElement>(null);
   const toastTimer = useRef<number | null>(null);
 
   const navigate = useCallback((to: string) => {
@@ -89,10 +104,13 @@ export default function App() {
       setWorkspace('demo');
       setTab('dag');
     } else if (next === '/app') {
-      setWorkspace((prev) => (prev === 'demo' ? 'default' : prev));
+      setWorkspace((prev) => {
+        if (prev && prev !== 'demo') return prev;
+        return authStatus?.default_workspace || (authStatus?.role === 'member' ? '' : 'default');
+      });
     }
     window.scrollTo({ top: 0 });
-  }, []);
+  }, [authStatus?.default_workspace, authStatus?.role]);
 
   useEffect(() => {
     const onPop = () => {
@@ -104,22 +122,36 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  const refreshAuth = useCallback(async () => {
+  const refreshAuth = useCallback(async (preferredWS?: string) => {
     try {
       const st = await fetchAuthStatus();
       setAuthStatus(st);
       if (!st.auth_enabled || st.authenticated) {
-        const ws = await fetchWorkspaces();
-        setWorkspaces(ws);
+        const wsRes = await fetchWorkspaces();
+        setWorkspaceItems(wsRes.workspace_items);
+        if (normalizeRoute(window.location.pathname) === '/app') {
+          setWorkspace((prev) => {
+            if (preferredWS) return preferredWS;
+            if (prev && prev !== 'demo' && wsRes.workspaces.includes(prev)) return prev;
+            if (st.default_workspace) return st.default_workspace;
+            if (wsRes.workspaces.length > 0) return wsRes.workspaces[0];
+            return st.role === 'member' ? '' : 'default';
+          });
+        }
+      } else {
+        setWorkspaceItems([]);
       }
     } catch {
       setAuthStatus({
         auth_enabled: false,
         authenticated: true,
         user: 'local',
+        role: 'admin',
+        default_workspace: 'default',
         mode: 'local',
         demo_workspace: 'demo',
       });
+      setWorkspace((prev) => prev || 'default');
     } finally {
       setAuthLoaded(true);
     }
@@ -131,10 +163,15 @@ export default function App() {
 
   const demoWorkspace = authStatus?.demo_workspace || 'demo';
   const isUnauthLocked = Boolean(authStatus?.auth_enabled && !authStatus.authenticated);
-  const isReadOnlyDemo = route === '/demo' && isUnauthLocked;
-  const activeWorkspace = isReadOnlyDemo ? demoWorkspace : workspace;
+  const isMember = Boolean(authStatus?.auth_enabled && authStatus.authenticated && authStatus.role === 'member');
+  const isReadOnlyDemo = route === '/demo' && (isUnauthLocked || isMember);
+  const fallbackWS = isMember ? authStatus?.default_workspace || workspaceItems[0]?.workspace_id || '' : 'default';
+  const activeWorkspace = route === '/demo' ? demoWorkspace : workspace || fallbackWS;
   const needsLogin = route === '/app' && isUnauthLocked;
-  const shouldLoadDashboard = authLoaded && (route === '/demo' || (route === '/app' && !needsLogin));
+  const shouldLoadDashboard =
+    authLoaded &&
+    Boolean(activeWorkspace) &&
+    (route === '/demo' || (route === '/app' && !needsLogin));
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -144,7 +181,7 @@ export default function App() {
 
   const load = useCallback(
     async (showSpinner = false) => {
-      if (!shouldLoadDashboard) return;
+      if (!shouldLoadDashboard || !activeWorkspace) return;
       if (showSpinner) setRefreshing(true);
       try {
         const ov = await fetchOverview(activeWorkspace);
@@ -164,7 +201,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!shouldLoadDashboard) return;
+    if (!shouldLoadDashboard || !activeWorkspace) return;
     void load();
     const es = new EventSource(`/api/v1/stream?workspace=${encodeURIComponent(activeWorkspace)}`);
     es.onopen = () => setSseConnected(true);
@@ -216,9 +253,13 @@ export default function App() {
     if (e.target === dialogRef.current) closeNewTaskModal();
   };
 
+  const handleWsDialogBackdropClick = (e: React.MouseEvent<HTMLDialogElement>) => {
+    if (e.target === wsDialogRef.current) wsDialogRef.current?.close();
+  };
+
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !goal.trim() || submitting) return;
+    if (!title.trim() || !goal.trim() || submitting || !activeWorkspace) return;
     setSubmitting(true);
     try {
       const parsedCost = Number(maxCost);
@@ -241,7 +282,32 @@ export default function App() {
     }
   };
 
+  const handleCreateWorkspace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newWsName.trim();
+    if (!cleaned || creatingWs) return;
+    setCreatingWs(true);
+    try {
+      const created = await createWorkspace(cleaned);
+      setNewWsName('');
+      wsDialogRef.current?.close();
+      const wsRes = await fetchWorkspaces();
+      setWorkspaceItems(wsRes.workspace_items);
+      setWorkspace(created.workspace_id);
+      if (route !== '/app') {
+        window.history.pushState({}, '', '/app');
+        setRoute('/app');
+      }
+      notify(`Created workspace "${created.name}"`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create workspace');
+    } finally {
+      setCreatingWs(false);
+    }
+  };
+
   const handleSeedDemo = useCallback(async () => {
+    if (!activeWorkspace) return;
     try {
       const res = await seedDemoWorkspace(activeWorkspace);
       notify(
@@ -250,8 +316,8 @@ export default function App() {
           : `Seeded sample workflow (${res.event_count} events)`
       );
       await load();
-      const ws = await fetchWorkspaces();
-      setWorkspaces(ws);
+      const wsRes = await fetchWorkspaces();
+      setWorkspaceItems(wsRes.workspace_items);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to seed sample workflow');
     }
@@ -259,7 +325,7 @@ export default function App() {
 
   const handleForkDebate = useCallback(
     async (taskId: string) => {
-      if (isReadOnlyDemo) return;
+      if (isReadOnlyDemo || !activeWorkspace) return;
       try {
         const res = await forkTask(taskId, {
           workspace_id: activeWorkspace,
@@ -277,7 +343,7 @@ export default function App() {
 
   const handleReplay = useCallback(
     async (taskId: string, fromSeq: number) => {
-      if (isReadOnlyDemo) return;
+      if (isReadOnlyDemo || !activeWorkspace) return;
       try {
         await forkTask(taskId, { workspace_id: activeWorkspace, mode: 'replay', from_seq: fromSeq });
         notify(`Forked replay branch from seq #${fromSeq}`);
@@ -296,7 +362,7 @@ export default function App() {
       decision: 'approve' | 'reject' | 'edit_and_resume' | 'abort',
       note: string
     ) => {
-      if (isReadOnlyDemo) return;
+      if (isReadOnlyDemo || !activeWorkspace) return;
       try {
         await resolveGate(gateId, { workspace_id: activeWorkspace, decision, note });
         notify(`Gate ${gateId} resolved (${decision})`);
@@ -311,6 +377,7 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await logoutOperator();
+      setWorkspace('');
       await refreshAuth();
       navigate('/');
     } catch (err) {
@@ -338,11 +405,13 @@ export default function App() {
   if (needsLogin) {
     return (
       <LoginView
-        mode={authStatus?.mode ?? 'cloud'}
+        authStatus={authStatus}
+        initialMagicToken={initialMagicToken}
         onNavigate={navigate}
-        onSuccess={() => {
-          void refreshAuth();
-          setWorkspace('default');
+        onSuccess={(defaultWS) => {
+          setInitialMagicToken('');
+          void refreshAuth(defaultWS);
+          if (defaultWS) setWorkspace(defaultWS);
         }}
       />
     );
@@ -372,6 +441,11 @@ export default function App() {
     { label: 'Total Spend', value: `$${totalSpend.toFixed(2)}` },
   ];
 
+  const selectorItems: WorkspaceItem[] =
+    workspaceItems.some((item) => item.workspace_id === activeWorkspace) || !activeWorkspace
+      ? workspaceItems
+      : [{ workspace_id: activeWorkspace, name: activeWorkspace }, ...workspaceItems];
+
   return (
     <div className="min-h-screen bg-[#09090b] text-zinc-100">
       {/* Top Bar (56px) */}
@@ -391,27 +465,42 @@ export default function App() {
             </a>
             <span className="hidden sm:inline text-zinc-700" aria-hidden="true">/</span>
 
-            {!isReadOnlyDemo && workspaces.length > 0 ? (
-              <div className="hidden sm:inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-[#111114] px-2 py-0.5 text-xs text-zinc-300">
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    sseConnected ? 'bg-emerald-500 rm-live-dot' : 'bg-zinc-500'
-                  }`}
-                />
-                <label htmlFor="ws-select" className="sr-only">Workspace</label>
-                <select
-                  id="ws-select"
-                  value={activeWorkspace}
-                  onChange={(e) => setWorkspace(e.target.value)}
-                  className="bg-transparent font-mono text-[11px] text-zinc-200 focus:outline-none cursor-pointer"
-                >
-                  {Array.from(new Set([activeWorkspace, ...workspaces])).map((ws) => (
-                    <option key={ws} value={ws} className="bg-[#111114] text-zinc-100">
-                      {ws}
-                    </option>
-                  ))}
-                </select>
-                <span className="text-zinc-500 text-[11px]">{sseConnected ? 'live' : 'syncing'}</span>
+            {!isReadOnlyDemo && selectorItems.length > 0 ? (
+              <div className="hidden sm:inline-flex items-center gap-1.5">
+                <div className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-[#111114] px-2 py-0.5 text-xs text-zinc-300">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      sseConnected ? 'bg-emerald-500 rm-live-dot' : 'bg-zinc-500'
+                    }`}
+                  />
+                  <label htmlFor="ws-select" className="sr-only">Workspace</label>
+                  <select
+                    id="ws-select"
+                    value={activeWorkspace}
+                    onChange={(e) => setWorkspace(e.target.value)}
+                    className="bg-transparent font-mono text-[11px] text-zinc-200 focus:outline-none cursor-pointer max-w-[190px]"
+                  >
+                    {selectorItems.map((item) => (
+                      <option key={item.workspace_id} value={item.workspace_id} className="bg-[#111114] text-zinc-100">
+                        {item.name === item.workspace_id
+                          ? item.workspace_id
+                          : `${item.name} (${item.workspace_id.slice(0, 7)})`}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-zinc-500 text-[11px]">{sseConnected ? 'live' : 'syncing'}</span>
+                </div>
+                {authStatus?.auth_enabled && authStatus.authenticated && (
+                  <button
+                    type="button"
+                    onClick={() => wsDialogRef.current?.showModal()}
+                    title="New workspace"
+                    aria-label="New workspace"
+                    className="rm-btn rounded-md border border-zinc-800 bg-[#111114] p-1 text-zinc-400 hover:bg-[#18181b] hover:text-zinc-100 cursor-pointer"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
             ) : (
               <span className="hidden sm:inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-[#111114] px-2 py-0.5 text-xs text-zinc-300">
@@ -456,7 +545,7 @@ export default function App() {
                 onClick={() => navigate('/app')}
                 className="rm-btn inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
               >
-                <span>Sign In</span>
+                <span>{authStatus?.authenticated ? 'Open My Workspace' : 'Sign In'}</span>
               </button>
             ) : (
               <button
@@ -478,15 +567,25 @@ export default function App() {
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             </button>
             {authStatus?.auth_enabled && authStatus.authenticated && (
-              <button
-                type="button"
-                onClick={() => void handleLogout()}
-                aria-label="Sign out"
-                title="Sign out"
-                className="rm-btn rounded-lg border border-zinc-800 bg-[#111114] p-2 text-zinc-400 hover:bg-[#18181b] hover:text-zinc-100 cursor-pointer"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-              </button>
+              <>
+                {authStatus.email && (
+                  <span
+                    title={authStatus.email}
+                    className="hidden md:inline-flex items-center rounded-lg border border-zinc-800 bg-[#111114] px-2.5 py-1.5 font-mono text-[11px] text-zinc-300 max-w-[180px] truncate"
+                  >
+                    {authStatus.email}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  aria-label="Sign out"
+                  title="Sign out"
+                  className="rm-btn rounded-lg border border-zinc-800 bg-[#111114] p-2 text-zinc-400 hover:bg-[#18181b] hover:text-zinc-100 cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -498,7 +597,10 @@ export default function App() {
             <div className="inline-flex items-center gap-2 text-zinc-300">
               <Eye className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
               <span>
-                <strong className="text-zinc-100">Read-Only Live Demo</strong> — real event-sourced workspace served by RelayMesh. Sign in to create tasks, fork debates, or resolve gates.
+                <strong className="text-zinc-100">Read-Only Live Demo</strong> — real event-sourced workspace served by RelayMesh.{' '}
+                {authStatus?.authenticated
+                  ? 'Switch to your personal workspace to create tasks or resolve gates.'
+                  : 'Sign in with email to create your own isolated workspace.'}
               </span>
             </div>
             <button
@@ -506,7 +608,7 @@ export default function App() {
               onClick={() => navigate('/app')}
               className="font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
             >
-              Operator Sign In →
+              {authStatus?.authenticated ? 'Open My Workspace →' : 'Sign In / Create Workspace →'}
             </button>
           </div>
         </div>
@@ -736,6 +838,65 @@ export default function App() {
               className="rm-btn rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
               {submitting ? 'Creating…' : 'Create Task'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* Native <dialog> for New Workspace */}
+      <dialog
+        ref={wsDialogRef}
+        onClick={handleWsDialogBackdropClick}
+        aria-labelledby="new-ws-dialog-title"
+        className="rm-dialog"
+      >
+        <form onSubmit={(e) => void handleCreateWorkspace(e)} className="flex flex-col">
+          <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
+            <div>
+              <h2 id="new-ws-dialog-title" className="text-sm font-semibold text-zinc-50">
+                Create Isolated Workspace
+              </h2>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Gets its own event ledger, tasks, artifacts, leases, and Human Gates.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => wsDialogRef.current?.close()}
+              aria-label="Close dialog"
+              className="rm-btn rounded-md p-1.5 text-zinc-400 hover:bg-[#222226] hover:text-zinc-100 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="px-5 py-4 space-y-1.5">
+            <label htmlFor="nw-name" className="block text-xs font-medium text-zinc-300">
+              Workspace name
+            </label>
+            <input
+              id="nw-name"
+              required
+              maxLength={48}
+              value={newWsName}
+              onChange={(e) => setNewWsName(e.target.value)}
+              placeholder="e.g. Launch Campaign"
+              className="w-full rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+            />
+          </div>
+          <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-zinc-800 bg-[#09090b]/40 rounded-b-[14px]">
+            <button
+              type="button"
+              onClick={() => wsDialogRef.current?.close()}
+              className="rm-btn rounded-lg border border-zinc-700 bg-transparent px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-[#18181b] hover:text-zinc-100 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={creatingWs}
+              className="rm-btn rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+            >
+              {creatingWs ? 'Creating…' : 'Create Workspace'}
             </button>
           </div>
         </form>

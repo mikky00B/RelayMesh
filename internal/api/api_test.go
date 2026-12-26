@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mikky00B/RelayMesh/internal/adapters"
 	"github.com/mikky00B/RelayMesh/internal/core"
+	"github.com/mikky00B/RelayMesh/internal/mail"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
 )
 
@@ -156,5 +160,227 @@ func TestAuthLoginSessionAndDemoReadOnlyIsolation(t *testing.T) {
 	outRes.Body.Close()
 	if len(outCookies) == 0 || outCookies[0].MaxAge >= 0 {
 		t.Fatalf("expected expired cookie on logout, got %+v", outCookies)
+	}
+}
+
+type mockMailer struct {
+	codes  map[string]string
+	magics map[string]string
+}
+
+func newMockMailer() *mockMailer {
+	return &mockMailer{
+		codes:  make(map[string]string),
+		magics: make(map[string]string),
+	}
+}
+
+func (m *mockMailer) SendAuthCode(_ context.Context, toEmail, code, magicURL string, _ time.Duration) error {
+	m.codes[toEmail] = code
+	if u, err := url.Parse(magicURL); err == nil {
+		m.magics[toEmail] = u.Query().Get("magic")
+	}
+	return nil
+}
+
+func (m *mockMailer) SendGateAlert(_ context.Context, _ string, _ mail.GateAlert) error {
+	return nil
+}
+
+func TestEmailOTPMagicLinkAndMultiUserIsolation(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "multi.db"), "multi-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mailer := newMockMailer()
+	mux := http.NewServeMux()
+	NewWithConfig(store, adapters.DefaultRegistry(), Config{
+		AuthSecret:    []byte("test-signing-secret-32-bytes-ok!"),
+		Mode:          "cloud",
+		DemoWorkspace: "demo",
+		PublicURL:     "https://relay.example.test",
+		Mailer:        mailer,
+	}).Mount(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Auth status reflects email auth enabled & password auth disabled
+	stRes, err := http.Get(srv.URL + "/api/v1/auth/status")
+	if err != nil || stRes.StatusCode != http.StatusOK {
+		t.Fatalf("auth status failed: %d %v", stRes.StatusCode, err)
+	}
+	var st struct {
+		AuthEnabled         bool `json:"auth_enabled"`
+		EmailAuthEnabled    bool `json:"email_auth_enabled"`
+		PasswordAuthEnabled bool `json:"password_auth_enabled"`
+	}
+	_ = json.NewDecoder(stRes.Body).Decode(&st)
+	stRes.Body.Close()
+	if !st.AuthEnabled || !st.EmailAuthEnabled || st.PasswordAuthEnabled {
+		t.Fatalf("unexpected auth status: %+v", st)
+	}
+
+	// 1. Alice requests OTP
+	reqA, _ := http.Post(srv.URL+"/api/v1/auth/request-code", "application/json", bytes.NewBufferString(`{"email":"alice@example.com"}`))
+	if reqA.StatusCode != http.StatusOK {
+		t.Fatalf("alice request-code failed: %d", reqA.StatusCode)
+	}
+	reqA.Body.Close()
+	aliceCode := mailer.codes["alice@example.com"]
+	if len(aliceCode) != 6 {
+		t.Fatalf("expected 6-digit OTP for alice, got %q", aliceCode)
+	}
+
+	// Wrong code rejected
+	badRes, _ := http.Post(srv.URL+"/api/v1/auth/verify-code", "application/json", bytes.NewBufferString(`{"email":"alice@example.com","code":"000000"}`))
+	if badRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong OTP, got %d", badRes.StatusCode)
+	}
+	badRes.Body.Close()
+
+	// Valid OTP logs Alice in and provisions personal workspace
+	okBody, _ := json.Marshal(map[string]string{"email": "alice@example.com", "code": aliceCode})
+	verA, _ := http.Post(srv.URL+"/api/v1/auth/verify-code", "application/json", bytes.NewReader(okBody))
+	if verA.StatusCode != http.StatusOK {
+		t.Fatalf("alice verify-code failed: %d", verA.StatusCode)
+	}
+	aliceCookie := verA.Cookies()[0]
+	var aliceAuth struct {
+		Role             string `json:"role"`
+		DefaultWorkspace string `json:"default_workspace"`
+	}
+	_ = json.NewDecoder(verA.Body).Decode(&aliceAuth)
+	verA.Body.Close()
+	if aliceAuth.Role != "member" || !strings.HasPrefix(aliceAuth.DefaultWorkspace, "ws_") {
+		t.Fatalf("unexpected alice auth payload: %+v", aliceAuth)
+	}
+
+	// Replaying OTP fails
+	replayRes, _ := http.Post(srv.URL+"/api/v1/auth/verify-code", "application/json", bytes.NewReader(okBody))
+	if replayRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed OTP, got %d", replayRes.StatusCode)
+	}
+	replayRes.Body.Close()
+
+	// Alice can create a task in her own workspace
+	doReq := func(method, path, body string, cookie *http.Cookie) *http.Response {
+		var r *http.Request
+		if body != "" {
+			r, _ = http.NewRequest(method, srv.URL+path, bytes.NewBufferString(body))
+			r.Header.Set("Content-Type", "application/json")
+		} else {
+			r, _ = http.NewRequest(method, srv.URL+path, nil)
+		}
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	r := doReq(http.MethodPost, "/api/v1/tasks", `{"workspace_id":"`+aliceAuth.DefaultWorkspace+`","title":"Alice task","goal":"Private"}`, aliceCookie)
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for alice own workspace write, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Alice can create a second isolated workspace and seed sample workflow into it
+	r = doReq(http.MethodPost, "/api/v1/workspaces", `{"name":"Side Project"}`, aliceCookie)
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating workspace, got %d", r.StatusCode)
+	}
+	var aliceWS2 WorkspaceItem
+	_ = json.NewDecoder(r.Body).Decode(&aliceWS2)
+	r.Body.Close()
+
+	r = doReq(http.MethodPost, "/api/v1/demo/seed", `{"workspace_id":"`+aliceWS2.WorkspaceID+`"}`, aliceCookie)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 seeding alice second workspace, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Alice is blocked from default (read/write) and demo (write)
+	r = doReq(http.MethodGet, "/api/v1/overview?workspace=default", "", aliceCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for member reading default, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+	r = doReq(http.MethodPost, "/api/v1/tasks", `{"workspace_id":"default","title":"Nope","goal":"Forbidden"}`, aliceCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for member writing default, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+	r = doReq(http.MethodPost, "/api/v1/tasks", `{"workspace_id":"demo","title":"Nope","goal":"ReadOnly"}`, aliceCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for member writing demo, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// 2. Bob signs in via Magic Link
+	reqB, _ := http.Post(srv.URL+"/api/v1/auth/request-code", "application/json", bytes.NewBufferString(`{"email":"bob@example.com"}`))
+	if reqB.StatusCode != http.StatusOK {
+		t.Fatalf("bob request-code failed: %d", reqB.StatusCode)
+	}
+	reqB.Body.Close()
+	bobMagic := mailer.magics["bob@example.com"]
+	if bobMagic == "" {
+		t.Fatal("expected magic token for bob")
+	}
+	magicBody, _ := json.Marshal(map[string]string{"magic_token": bobMagic})
+	verB, _ := http.Post(srv.URL+"/api/v1/auth/verify-code", "application/json", bytes.NewReader(magicBody))
+	if verB.StatusCode != http.StatusOK {
+		t.Fatalf("bob magic verify failed: %d", verB.StatusCode)
+	}
+	bobCookie := verB.Cookies()[0]
+	var bobAuth struct {
+		DefaultWorkspace string `json:"default_workspace"`
+	}
+	_ = json.NewDecoder(verB.Body).Decode(&bobAuth)
+	verB.Body.Close()
+	if bobAuth.DefaultWorkspace == aliceAuth.DefaultWorkspace {
+		t.Fatal("expected distinct personal workspaces for Alice and Bob")
+	}
+
+	// Cross-user isolation: Bob cannot read or write Alice's workspace
+	r = doReq(http.MethodGet, "/api/v1/overview?workspace="+aliceAuth.DefaultWorkspace, "", bobCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for bob reading alice workspace, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+	r = doReq(http.MethodGet, "/api/v1/events?workspace="+aliceAuth.DefaultWorkspace, "", bobCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for bob reading alice events, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+	r = doReq(http.MethodPost, "/api/v1/tasks", `{"workspace_id":"`+aliceAuth.DefaultWorkspace+`","title":"Intrude","goal":"Blocked"}`, bobCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for bob writing alice workspace, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Workspace lists are isolated per user
+	r = doReq(http.MethodGet, "/api/v1/workspaces", "", aliceCookie)
+	var aliceList struct {
+		Workspaces []string `json:"workspaces"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&aliceList)
+	r.Body.Close()
+	if len(aliceList.Workspaces) != 2 {
+		t.Fatalf("expected 2 workspaces for alice, got %+v", aliceList.Workspaces)
+	}
+
+	r = doReq(http.MethodGet, "/api/v1/workspaces", "", bobCookie)
+	var bobList struct {
+		Workspaces []string `json:"workspaces"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&bobList)
+	r.Body.Close()
+	if len(bobList.Workspaces) != 1 || bobList.Workspaces[0] != bobAuth.DefaultWorkspace {
+		t.Fatalf("expected only bob's personal workspace, got %+v", bobList.Workspaces)
 	}
 }

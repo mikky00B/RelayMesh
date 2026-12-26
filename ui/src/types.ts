@@ -107,10 +107,23 @@ export interface OverviewResponse {
   events: EventEnvelope[];
 }
 
+export interface WorkspaceItem {
+  workspace_id: string;
+  name: string;
+  readonly?: boolean;
+  created_at?: string;
+}
+
 export interface AuthStatus {
   auth_enabled: boolean;
+  email_auth_enabled?: boolean;
+  password_auth_enabled?: boolean;
   authenticated: boolean;
   user: string;
+  user_id?: string;
+  email?: string;
+  role?: 'admin' | 'member';
+  default_workspace?: string;
   mode: 'local' | 'cloud';
   demo_workspace: string;
 }

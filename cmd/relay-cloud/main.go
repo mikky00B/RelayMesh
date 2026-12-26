@@ -23,6 +23,7 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/cloudmcp"
 	"github.com/mikky00B/RelayMesh/internal/core"
 	"github.com/mikky00B/RelayMesh/internal/demo"
+	"github.com/mikky00B/RelayMesh/internal/mail"
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
 	"github.com/mikky00B/RelayMesh/internal/notify"
 	"github.com/mikky00B/RelayMesh/internal/store/postgres"
@@ -46,7 +47,8 @@ func main() {
 		Short: "RelayMesh Cloud Hub — OAuth 2.1 remote MCP, WebSocket HLC sync relay, brief queue & notifier",
 	}
 
-	var addr, publicURL, dbPath, databaseURL, apiKey, uiPassword, devicePubkeysRaw string
+	var addr, publicURL, dbPath, databaseURL, apiKey, uiPassword, authSecret, devicePubkeysRaw string
+	var resendAPIKey, emailFrom, adminEmail string
 	var allowDevSync, seedDemo bool
 
 	serveCmd := &cobra.Command{
@@ -67,6 +69,37 @@ func main() {
 			}
 			if uiPassword == "" {
 				uiPassword = apiKey
+			}
+			if authSecret == "" {
+				authSecret = os.Getenv("RELAYCLOUD_AUTH_SECRET")
+			}
+			if resendAPIKey == "" {
+				resendAPIKey = os.Getenv("RESEND_API_KEY")
+			}
+			if emailFrom == "" {
+				emailFrom = os.Getenv("RELAYCLOUD_EMAIL_FROM")
+			}
+			if emailFrom == "" {
+				emailFrom = "RelayMesh <auth@relaymesh.local>"
+			}
+			if adminEmail == "" {
+				adminEmail = os.Getenv("RELAYCLOUD_ADMIN_EMAIL")
+			}
+			var secretSource string
+			switch {
+			case authSecret != "":
+				secretSource = authSecret
+			case uiPassword != "":
+				secretSource = uiPassword
+			case apiKey != "":
+				secretSource = apiKey
+			default:
+				secretSource = resendAPIKey
+			}
+			var mailer mail.Mailer
+			if resendAPIKey != "" {
+				mailer = mail.NewResendMailer(resendAPIKey, emailFrom)
+				slog.Info("relay-cloud email auth enabled via Resend", "from", emailFrom)
 			}
 			if !seedDemo {
 				if v := os.Getenv("RELAYCLOUD_SEED_DEMO"); v == "true" || v == "1" {
@@ -137,6 +170,7 @@ func main() {
 					case core.EventGateTriggered:
 						var p core.GateTriggeredPayload
 						if json.Unmarshal(env.Payload, &p) == nil {
+							actionURL := strings.TrimRight(publicURL, "/") + "/app"
 							_ = notifier.Notify(evCtx, notify.Alert{
 								Kind:        core.EventGateTriggered,
 								WorkspaceID: env.WorkspaceID,
@@ -147,6 +181,30 @@ func main() {
 								Summary:     p.ContextSummary,
 								ActionURL:   strings.TrimRight(publicURL, "/") + "/v1/gates",
 							})
+							if mailer != nil && uiStore != nil {
+								toEmail, _ := uiStore.WorkspaceOwnerEmail(evCtx, env.WorkspaceID)
+								if toEmail == "" {
+									toEmail = adminEmail
+								}
+								if toEmail != "" {
+									alert := mail.GateAlert{
+										WorkspaceID: env.WorkspaceID,
+										TaskID:      p.TaskID,
+										GateID:      p.GateID,
+										Reason:      p.Reason,
+										Severity:    p.Severity,
+										Summary:     p.ContextSummary,
+										ActionURL:   actionURL,
+									}
+									go func() {
+										mailCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+										defer cancel()
+										if err := mailer.SendGateAlert(mailCtx, toEmail, alert); err != nil {
+											slog.Warn("failed to send gate alert email", "workspace", alert.WorkspaceID, "err", err)
+										}
+									}()
+								}
+							}
 						}
 					case core.EventWakeupFallbackToHuman:
 						var p core.WakeupFallbackPayload
@@ -186,10 +244,18 @@ func main() {
 			})
 			oauth.Mount(mux, mcpHandler)
 			mux.Handle("/sync/ws", hub)
+			var authSecretBytes []byte
+			if secretSource != "" {
+				authSecretBytes = []byte(secretSource)
+			}
 			api.NewWithConfig(uiStore, adapters.DefaultRegistry(), api.Config{
 				AuthPassword:  uiPassword,
+				AuthSecret:    authSecretBytes,
 				Mode:          "cloud",
 				DemoWorkspace: "demo",
+				PublicURL:     publicURL,
+				AdminEmail:    adminEmail,
+				Mailer:        mailer,
 			}).Mount(mux)
 			a2a.NewGateway(uiStore, publicURL, "default").Mount(mux)
 			mux.Handle("/", webui.Handler())
@@ -292,6 +358,10 @@ func main() {
 	serveCmd.Flags().StringVar(&databaseURL, "database-url", "", "PostgreSQL connection URL (or DATABASE_URL env)")
 	serveCmd.Flags().StringVar(&apiKey, "api-key", "", "Bearer API key for /v1/* endpoints (or RELAYCLOUD_API_KEY env)")
 	serveCmd.Flags().StringVar(&uiPassword, "ui-password", "", "Operator password for Mission Control UI (or RELAYCLOUD_UI_PASSWORD env; defaults to api-key)")
+	serveCmd.Flags().StringVar(&authSecret, "auth-secret", "", "HMAC secret for session cookies (or RELAYCLOUD_AUTH_SECRET env)")
+	serveCmd.Flags().StringVar(&resendAPIKey, "resend-api-key", "", "Resend API key for passwordless email sign-in and gate alerts (or RESEND_API_KEY env)")
+	serveCmd.Flags().StringVar(&emailFrom, "email-from", "", "From header for outgoing emails (or RELAYCLOUD_EMAIL_FROM env)")
+	serveCmd.Flags().StringVar(&adminEmail, "admin-email", "", "Email address granted admin role on sign-in (or RELAYCLOUD_ADMIN_EMAIL env)")
 	serveCmd.Flags().BoolVar(&seedDemo, "seed-demo", false, "Idempotently seed the public read-only 'demo' workspace on startup (or RELAYCLOUD_SEED_DEMO=true)")
 	serveCmd.Flags().StringVar(&devicePubkeysRaw, "device-pubkeys", "", "Comma-separated deviceID=base64Ed25519PubKey entries")
 	serveCmd.Flags().BoolVar(&allowDevSync, "allow-dev-sync", false, "Allow unverified /sync/ws connections (local dev only)")

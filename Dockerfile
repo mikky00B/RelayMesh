@@ -14,10 +14,10 @@ COPY --from=ui-builder /src/internal/webui/dist ./internal/webui/dist
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/relay-cloud ./cmd/relay-cloud
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata && adduser -D -u 10001 relay
+RUN apk add --no-cache ca-certificates tzdata && adduser -D -u 10001 relay && mkdir -p /data && chown relay:relay /data
 USER relay
 WORKDIR /app
 COPY --from=builder /out/relay-cloud /usr/local/bin/relay-cloud
 EXPOSE 8080
 ENTRYPOINT ["relay-cloud"]
-CMD ["serve", "--addr", ":8080", "--db", "/tmp/relay-cloud-mirror.db"]
+CMD ["serve", "--addr", ":8080", "--db", "/data/relay-cloud.db"]

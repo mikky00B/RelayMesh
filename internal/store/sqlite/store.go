@@ -2260,10 +2260,15 @@ func (s *Store) ListTaintLineage(ctx context.Context, workspaceID string) ([]Tai
 	return out, rows.Err()
 }
 
-// ListWorkspaces returns sorted distinct workspace IDs recorded in events,
-// always including "default".
+// ListWorkspaces returns sorted distinct workspace IDs recorded in events or
+// user_workspaces, always including "default".
 func (s *Store) ListWorkspaces(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT workspace_id FROM events ORDER BY workspace_id ASC`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT workspace_id FROM (
+			SELECT workspace_id FROM events
+			UNION
+			SELECT workspace_id FROM user_workspaces
+		) ORDER BY workspace_id ASC`)
 	if err != nil {
 		return nil, err
 	}
