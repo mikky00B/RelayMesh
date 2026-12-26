@@ -66,6 +66,26 @@ const STATE_META: Record<string, { dot: string; pill: string; label: string }> =
   },
 };
 
+const WAKE_META: Record<string, { label: string; cls: string }> = {
+  dispatched: { label: 'dispatched', cls: 'text-zinc-300 bg-zinc-800/80 border-zinc-700' },
+  acked: { label: 'acked', cls: 'text-sky-300 bg-sky-500/15 border-sky-500/35' },
+  running: { label: 'running', cls: 'text-sky-300 bg-sky-500/15 border-sky-500/35' },
+  completed: { label: 'completed', cls: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/35' },
+  failed: { label: 'failed', cls: 'text-red-300 bg-red-500/15 border-red-500/35' },
+  timed_out: { label: 'timed out', cls: 'text-red-300 bg-red-500/15 border-red-500/40' },
+  fallback: { label: 'fallback', cls: 'text-amber-300 bg-amber-500/15 border-amber-500/40' },
+};
+
+function formatDuration(ms?: number): string {
+  if (!ms || ms <= 0) return '';
+  if (ms < 1000) return `${ms}ms`;
+  const s = ms / 1000;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  const rem = Math.round(s % 60);
+  return `${m}m ${rem}s`;
+}
+
 type TaskNodeData = {
   task: TaskSummary;
   selected: boolean;
@@ -75,11 +95,14 @@ type TaskNodeData = {
 function TaskNode({ data }: NodeProps<Node<TaskNodeData>>) {
   const { task, selected, onSelect } = data;
   const meta = STATE_META[task.state] ?? STATE_META.queued;
+  const wake = task.wake_status ? WAKE_META[task.wake_status] : undefined;
   const borderClass = selected
     ? 'border-zinc-400 shadow-[0_0_0_1px_rgba(250,250,250,0.18)]'
-    : task.tainted
-      ? 'border-amber-500/55'
-      : 'border-zinc-800 hover:border-zinc-600';
+    : task.wake_status === 'failed' || task.wake_status === 'timed_out'
+      ? 'border-red-500/55'
+      : task.tainted || task.wake_status === 'fallback'
+        ? 'border-amber-500/55'
+        : 'border-zinc-800 hover:border-zinc-600';
 
   return (
     <div
@@ -129,6 +152,28 @@ function TaskNode({ data }: NodeProps<Node<TaskNodeData>>) {
             h:{task.hop_count} · t:{task.turn_count} · ${task.cost_usd.toFixed(2)}
           </span>
         </div>
+
+        {wake && (
+          <div className="space-y-1 pt-1.5 border-t border-zinc-800/60 text-[10px] tabular-nums">
+            <div className="flex items-center justify-between gap-2">
+              <span className={`inline-flex items-center rounded-full border px-1.5 py-0.5 font-medium ${wake.cls}`}>
+                wake: {wake.label}
+              </span>
+              <span className="font-mono text-zinc-500 truncate">
+                {formatDuration(task.wake_duration_ms) || (task.wake_run_ref ? task.wake_run_ref.slice(0, 14) : '')}
+              </span>
+            </div>
+            {(task.wake_status === 'failed' || task.wake_status === 'timed_out' || task.wake_status === 'fallback') && task.wake_summary && (
+              <div
+                className={`truncate font-mono text-[10px] ${
+                  task.wake_status === 'fallback' ? 'text-amber-300/90' : 'text-red-300/90'
+                }`}
+              >
+                {task.wake_summary}
+              </div>
+            )}
+          </div>
+        )}
       </div>
       <Handle type="source" position={Position.Right} />
     </div>
@@ -416,6 +461,36 @@ export function TaskDAG({ tasks, openGates, onForkDebate, onNewTask, onOpenGates
                     </button>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {selectedTask.wake_status && (
+              <div className="rounded-lg border border-zinc-800 bg-[#09090b] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium text-zinc-400">Wake Execution</span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                      (WAKE_META[selectedTask.wake_status] ?? WAKE_META.dispatched).cls
+                    }`}
+                  >
+                    {(WAKE_META[selectedTask.wake_status] ?? WAKE_META.dispatched).label}
+                  </span>
+                </div>
+                {selectedTask.wake_run_ref && (
+                  <div className="font-mono text-[10px] text-zinc-300 break-all">
+                    run: {selectedTask.wake_run_ref}
+                  </div>
+                )}
+                {formatDuration(selectedTask.wake_duration_ms) && (
+                  <div className="font-mono text-[10px] text-zinc-400 tabular-nums">
+                    duration: {formatDuration(selectedTask.wake_duration_ms)}
+                  </div>
+                )}
+                {selectedTask.wake_summary && (
+                  <p className="text-[11px] text-zinc-300 leading-relaxed whitespace-pre-wrap break-words max-h-36 overflow-auto border-t border-zinc-800/80 pt-2">
+                    {selectedTask.wake_summary}
+                  </p>
+                )}
               </div>
             )}
           </div>

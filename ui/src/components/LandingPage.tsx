@@ -77,6 +77,8 @@ const MCP_TOOLS = [
   ['workspace_brief', 'Bounded Scoped Brief from each agent cursor delta'],
   ['task_create', 'DAG task node with Handoff Contract & depends_on'],
   ['task_claim', 'Atomic claim returning lease + monotonic fence'],
+  ['task_complete', 'Close task, run verification hooks & unblock DAG'],
+  ['task_fail', 'Record failure or requeue task & release lease'],
   ['artifact_read', 'Read versioned Living Artifact (@vN or latest)'],
   ['artifact_patch', 'Optimistic vN+1 patch with SHA-256 & sticky taint'],
   ['lease_acquire', 'TTL advisory lock on a file or resource URI'],
@@ -429,7 +431,7 @@ export function LandingPage({ onNavigate, authStatus }: Props) {
           <div className="rounded-xl border border-zinc-800 bg-[#111114] overflow-hidden">
             <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between text-xs">
               <span className="font-semibold text-zinc-200">Compact MCP Surface</span>
-              <span className="font-mono text-zinc-500">10 core tools</span>
+              <span className="font-mono text-zinc-500">12 core tools</span>
             </div>
             <div className="divide-y divide-zinc-800/70">
               {MCP_TOOLS.map(([name, desc]) => (

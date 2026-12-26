@@ -98,13 +98,15 @@ docker compose up --build
 ./bin/relayd serve --supervise --repo . --cloud-url ws://127.0.0.1:8080/sync/ws
 ```
 
-## Core MCP Tools (10)
+## Core MCP Tools (12)
 
 | Tool | Purpose |
 | :--- | :--- |
-| `workspace_brief` | Compiles a bounded Scoped Brief (contract, pinned decisions, artifacts, unread delta) |
+| `workspace_brief` | Compiles a bounded Scoped Brief (contract, pinned decisions, artifacts, unread delta, and required reporting instructions) |
 | `task_create` | Creates a DAG task node with a structured Handoff Contract |
 | `task_claim` | Atomically claims a task and returns a lease + fencing token |
+| `task_complete` | Marks a task completed, runs verification hooks if configured, releases its lease, and unblocks DAG dependents |
+| `task_fail` | Records a task failure (or requeues if `retryable=true`) and releases its lease |
 | `artifact_read` | Reads a versioned Living Artifact (`@vN` or latest) |
 | `artifact_patch` | Creates `v1` or patches `vN+1` with optimistic concurrency & SHA-256 hash |
 | `lease_acquire` | Acquires a TTL advisory lease on a file/resource URI |

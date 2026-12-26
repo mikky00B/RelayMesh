@@ -200,7 +200,19 @@ export function EventTimeline({ events, readOnly, onReplay }: Props) {
                       </span>
                     </div>
                   </div>
-                  <div className="mt-0.5 font-medium text-zinc-100 truncate">{ev.type}</div>
+                  <div
+                    className={`mt-0.5 font-medium truncate ${
+                      ev.type === 'wakeup.completed' || ev.type === 'task.completed'
+                        ? 'text-emerald-300'
+                        : ev.type === 'wakeup.failed' || ev.type === 'task.failed'
+                          ? 'text-red-300'
+                          : ev.type === 'wakeup.fallback_to_human'
+                            ? 'text-amber-300'
+                            : 'text-zinc-100'
+                    }`}
+                  >
+                    {ev.type}
+                  </div>
                   <div className="text-[11px] text-zinc-400 truncate">{ev.actor.id}</div>
                 </button>
               );

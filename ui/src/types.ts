@@ -9,6 +9,10 @@ export interface TaskSummary {
   cost_usd: number;
   tainted: boolean;
   branch?: string;
+  wake_status?: string;
+  wake_run_ref?: string;
+  wake_duration_ms?: number;
+  wake_summary?: string;
   contract: {
     goal: string;
     preferred_agent?: string;
