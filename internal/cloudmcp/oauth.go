@@ -19,11 +19,12 @@ import (
 
 // OAuthConfig configures RelayMesh Cloud's OAuth 2.1 + PKCE + RFC 9728/8414/8707 server.
 type OAuthConfig struct {
-	IssuerURL    string // e.g. https://hub.example.com
-	ResourceURL  string // e.g. https://hub.example.com/mcp
-	ResourceName string
-	Scopes       []string
-	TokenTTL     time.Duration
+	IssuerURL     string // e.g. https://hub.example.com
+	ResourceURL   string // e.g. https://hub.example.com/mcp
+	ResourceName  string
+	Scopes        []string
+	TokenTTL      time.Duration
+	ExtraVerifier func(ctx context.Context, token string) (*auth.TokenInfo, error)
 }
 
 type oauthClient struct {
@@ -288,19 +289,24 @@ func (s *OAuthServer) TokenHandler() http.HandlerFunc {
 
 // Middleware protects the MCP endpoint with RFC 9728 WWW-Authenticate bearer checks.
 func (s *OAuthServer) Middleware() func(http.Handler) http.Handler {
-	verifier := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+	verifier := func(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
 		s.mu.RLock()
 		it, ok := s.tokens[token]
 		s.mu.RUnlock()
-		if !ok || !oauthex.MatchesResource([]string{it.Resource}, s.cfg.ResourceURL) {
-			return nil, auth.ErrInvalidToken
+		if ok && oauthex.MatchesResource([]string{it.Resource}, s.cfg.ResourceURL) {
+			return &auth.TokenInfo{
+				Scopes:     it.Scopes,
+				Expiration: it.ExpiresAt,
+				UserID:     it.UserID,
+				Extra:      map[string]any{"resource": it.Resource},
+			}, nil
 		}
-		return &auth.TokenInfo{
-			Scopes:     it.Scopes,
-			Expiration: it.ExpiresAt,
-			UserID:     it.UserID,
-			Extra:      map[string]any{"resource": it.Resource},
-		}, nil
+		if s.cfg.ExtraVerifier != nil {
+			if info, err := s.cfg.ExtraVerifier(ctx, token); err == nil && info != nil {
+				return info, nil
+			}
+		}
+		return nil, auth.ErrInvalidToken
 	}
 	return auth.RequireBearerToken(verifier, &auth.RequireBearerTokenOptions{
 		ResourceMetadataURL: s.cfg.IssuerURL + "/.well-known/oauth-protected-resource",

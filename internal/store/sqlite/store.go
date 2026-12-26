@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -24,8 +25,34 @@ var schemaSQL string
 
 // Store implements the RelayMesh event-sourced Blackboard backed by pure-Go SQLite (WAL mode).
 type Store struct {
-	db    *sql.DB
-	clock *core.Clock
+	db          *sql.DB
+	clock       *core.Clock
+	hookMu      sync.RWMutex
+	afterAppend func(context.Context, core.EventEnvelope)
+}
+
+// SetAfterAppendHook registers a callback invoked strictly after a transaction commits.
+func (s *Store) SetAfterAppendHook(fn func(context.Context, core.EventEnvelope)) {
+	s.hookMu.Lock()
+	defer s.hookMu.Unlock()
+	s.afterAppend = fn
+}
+
+func (s *Store) fireAfterAppend(ctx context.Context, envs ...core.EventEnvelope) {
+	if s == nil {
+		return
+	}
+	s.hookMu.RLock()
+	fn := s.afterAppend
+	s.hookMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	for _, e := range envs {
+		if e.EventID != "" {
+			fn(ctx, e)
+		}
+	}
 }
 
 // Open initializes (or opens) the SQLite WAL database at dbPath and applies migrations.
@@ -78,6 +105,16 @@ func (s *Store) Close() error {
 // Append writes an immutable EventEnvelope inside a BEGIN IMMEDIATE transaction,
 // enforcing per-workspace idempotency and monotonic seq allocation.
 func (s *Store) Append(ctx context.Context, env core.EventEnvelope) (core.EventEnvelope, error) {
+	out, err := s.AppendMirror(ctx, env)
+	if err != nil {
+		return core.EventEnvelope{}, err
+	}
+	s.fireAfterAppend(ctx, out)
+	return out, nil
+}
+
+// AppendMirror writes an inbound replicated EventEnvelope without firing the afterAppend hook.
+func (s *Store) AppendMirror(ctx context.Context, env core.EventEnvelope) (core.EventEnvelope, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return core.EventEnvelope{}, err
@@ -534,6 +571,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (core.EventE
 	if err := tx.Commit(); err != nil {
 		return core.EventEnvelope{}, "", err
 	}
+	s.fireAfterAppend(ctx, env)
 	return env, p.TaskID, nil
 }
 
@@ -585,20 +623,22 @@ func (s *Store) ClaimTask(ctx context.Context, workspaceID, taskID, agentID stri
 	if idempotencyKey != "" {
 		startIdem = idempotencyKey + ":start"
 	}
-	if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+	startEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 		WorkspaceID:    workspaceID,
 		TaskID:         taskID,
 		Actor:          core.Actor{Kind: core.ActorAgent, ID: agentID, TrustTier: tier},
 		IdempotencyKey: startIdem,
 		Type:           core.EventTaskStarted,
 		Payload:        startPayload,
-	}); err != nil {
+	})
+	if err != nil {
 		return core.LeaseAcquiredPayload{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
 		return core.LeaseAcquiredPayload{}, err
 	}
+	s.fireAfterAppend(ctx, startEnv)
 	return lease, nil
 }
 
@@ -725,17 +765,22 @@ func (s *Store) ReleaseLease(ctx context.Context, workspaceID, resourceURI, hold
 		HolderID:    holderID,
 		Reason:      reason,
 	})
-	if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+	relEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 		WorkspaceID:    workspaceID,
 		TaskID:         taskID,
 		Actor:          core.Actor{Kind: core.ActorAgent, ID: holderID, TrustTier: core.TrustT1Sandboxed},
 		IdempotencyKey: idempotencyKey,
 		Type:           core.EventLeaseReleased,
 		Payload:        payload,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.fireAfterAppend(ctx, relEnv)
+	return nil
 }
 
 // PatchArtifactParams holds inputs for creating or patching a versioned artifact.
@@ -822,7 +867,7 @@ func (s *Store) PatchArtifact(ctx context.Context, p PatchArtifactParams) (Artif
 			Content:    p.Content,
 			SHA256:     hash,
 		})
-		if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+		createdEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 			EventID:        eventID,
 			WorkspaceID:    p.WorkspaceID,
 			TaskID:         p.TaskID,
@@ -831,7 +876,8 @@ func (s *Store) PatchArtifact(ctx context.Context, p PatchArtifactParams) (Artif
 			IdempotencyKey: p.IdempotencyKey,
 			Type:           core.EventArtifactCreated,
 			Payload:        payload,
-		}); err != nil {
+		})
+		if err != nil {
 			return ArtifactResult{}, err
 		}
 		if p.TaskID != "" && taint.Tainted {
@@ -842,6 +888,7 @@ func (s *Store) PatchArtifact(ctx context.Context, p PatchArtifactParams) (Artif
 		if err := tx.Commit(); err != nil {
 			return ArtifactResult{}, err
 		}
+		s.fireAfterAppend(ctx, createdEnv)
 		return ArtifactResult{
 			ArtifactID:   p.ArtifactID,
 			Kind:         p.Kind,
@@ -877,7 +924,7 @@ func (s *Store) PatchArtifact(ctx context.Context, p PatchArtifactParams) (Artif
 		Patch:       p.Content,
 		SHA256:      hash,
 	})
-	if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+	patchedEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 		EventID:        eventID,
 		WorkspaceID:    p.WorkspaceID,
 		TaskID:         p.TaskID,
@@ -886,7 +933,8 @@ func (s *Store) PatchArtifact(ctx context.Context, p PatchArtifactParams) (Artif
 		IdempotencyKey: p.IdempotencyKey,
 		Type:           core.EventArtifactPatched,
 		Payload:        payload,
-	}); err != nil {
+	})
+	if err != nil {
 		return ArtifactResult{}, err
 	}
 	if p.TaskID != "" && taint.Tainted {
@@ -897,6 +945,7 @@ func (s *Store) PatchArtifact(ctx context.Context, p PatchArtifactParams) (Artif
 	if err := tx.Commit(); err != nil {
 		return ArtifactResult{}, err
 	}
+	s.fireAfterAppend(ctx, patchedEnv)
 	return ArtifactResult{
 		ArtifactID:   p.ArtifactID,
 		Kind:         kind,
@@ -1038,7 +1087,7 @@ func (s *Store) RequestHandoff(ctx context.Context, p HandoffParams) (HandoffRes
 			Options:        []string{"approve", "reject", "edit_and_resume", "abort"},
 			BlockingAction: fmt.Sprintf("handoff %s -> %s", p.FromAgent, p.ToAgent),
 		})
-		if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+		gateEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 			EventID:        eventID,
 			WorkspaceID:    p.WorkspaceID,
 			TaskID:         p.TaskID,
@@ -1047,12 +1096,14 @@ func (s *Store) RequestHandoff(ctx context.Context, p HandoffParams) (HandoffRes
 			IdempotencyKey: p.IdempotencyKey,
 			Type:           core.EventGateTriggered,
 			Payload:        gatePayload,
-		}); err != nil {
+		})
+		if err != nil {
 			return HandoffResult{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			return HandoffResult{}, err
 		}
+		s.fireAfterAppend(ctx, gateEnv)
 		return HandoffResult{
 			Allowed:    false,
 			GateID:     gateID,
@@ -1071,7 +1122,7 @@ func (s *Store) RequestHandoff(ctx context.Context, p HandoffParams) (HandoffRes
 		ArtifactRefs:    p.ArtifactRefs,
 		HopCount:        nextHop,
 	})
-	if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+	hoEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 		EventID:        eventID,
 		WorkspaceID:    p.WorkspaceID,
 		TaskID:         p.TaskID,
@@ -1080,12 +1131,14 @@ func (s *Store) RequestHandoff(ctx context.Context, p HandoffParams) (HandoffRes
 		IdempotencyKey: p.IdempotencyKey,
 		Type:           core.EventTaskHandoffRequested,
 		Payload:        handoffPayload,
-	}); err != nil {
+	})
+	if err != nil {
 		return HandoffResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return HandoffResult{}, err
 	}
+	s.fireAfterAppend(ctx, hoEnv)
 	return HandoffResult{
 		Allowed:  true,
 		HopCount: nextHop,
@@ -1183,7 +1236,7 @@ func (s *Store) PostThread(ctx context.Context, p ThreadPostParams) (string, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+	msgEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 		EventID:        eventID,
 		WorkspaceID:    p.WorkspaceID,
 		ThreadID:       p.ThreadID,
@@ -1193,7 +1246,8 @@ func (s *Store) PostThread(ctx context.Context, p ThreadPostParams) (string, err
 		IdempotencyKey: p.IdempotencyKey,
 		Type:           core.EventMessagePosted,
 		Payload:        payload,
-	}); err != nil {
+	})
+	if err != nil {
 		return "", err
 	}
 
@@ -1216,7 +1270,7 @@ func (s *Store) PostThread(ctx context.Context, p ThreadPostParams) (string, err
 			Statement:  p.Body,
 			Rationale:  p.Rationale,
 		})
-		if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+		decEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 			WorkspaceID:    p.WorkspaceID,
 			ThreadID:       p.ThreadID,
 			TaskID:         p.TaskID,
@@ -1225,14 +1279,21 @@ func (s *Store) PostThread(ctx context.Context, p ThreadPostParams) (string, err
 			IdempotencyKey: decIdem,
 			Type:           core.EventDecisionPinned,
 			Payload:        dp,
-		}); err != nil {
+		})
+		if err != nil {
 			return "", err
 		}
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		s.fireAfterAppend(ctx, msgEnv, decEnv)
+		return msgID, nil
 	}
 
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
+	s.fireAfterAppend(ctx, msgEnv)
 	return msgID, nil
 }
 
@@ -1871,17 +1932,22 @@ func (s *Store) ResolveGate(ctx context.Context, workspaceID, gateID, resolvedBy
 		Decision:             decision,
 		OverrideInstructions: overrideInstructions,
 	})
-	if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+	gateEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 		WorkspaceID:    workspaceID,
 		TaskID:         taskID,
 		Actor:          core.Actor{Kind: core.ActorHuman, ID: resolvedBy, TrustTier: core.TrustT2Privileged},
 		IdempotencyKey: idem,
 		Type:           core.EventGateResolved,
 		Payload:        payload,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.fireAfterAppend(ctx, gateEnv)
+	return nil
 }
 
 // RecordWakeupDispatched appends wakeup.dispatched.
@@ -2033,16 +2099,21 @@ func (s *Store) RecordTaskSpend(ctx context.Context, workspaceID, taskID, agentI
 			ContextSummary: fmt.Sprintf("task spend $%.4f exceeded max_cost_usd $%.4f", newTotal, contract.Budget.MaxCostUSD),
 			Options:        []string{"approve", "reject", "abort"},
 		})
-		if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+		gateEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 			WorkspaceID: workspaceID,
 			TaskID:      taskID,
 			Actor:       core.Actor{Kind: core.ActorSystem, ID: "system:policy", TrustTier: core.TrustT1Sandboxed},
 			Type:        core.EventGateTriggered,
 			Payload:     gp,
-		}); err != nil {
+		})
+		if err != nil {
 			return false, "", err
 		}
-		blocked = true
+		if err := tx.Commit(); err != nil {
+			return false, "", err
+		}
+		s.fireAfterAppend(ctx, gateEnv)
+		return true, gateID, nil
 	}
 	if err := tx.Commit(); err != nil {
 		return false, "", err
@@ -2093,6 +2164,7 @@ func (s *Store) ForkTask(ctx context.Context, workspaceID, sourceTaskID, mode st
 	inheritedTaint := core.Taint{Tainted: srcTainted == 1, Sources: srcSources}
 
 	forkedIDs := make([]string, 0, len(agents))
+	emitted := make([]core.EventEnvelope, 0, len(agents)+1)
 	for _, agent := range agents {
 		childID := core.NewID(mode)
 		childContract := src.Contract
@@ -2112,16 +2184,18 @@ func (s *Store) ForkTask(ctx context.Context, workspaceID, sourceTaskID, mode st
 			Title:    title,
 			Contract: childContract,
 		})
-		if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+		childEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 			WorkspaceID: workspaceID,
 			TaskID:      childID,
 			Actor:       actor,
 			Taint:       inheritedTaint,
 			Type:        core.EventTaskCreated,
 			Payload:     cp,
-		}); err != nil {
+		})
+		if err != nil {
 			return nil, err
 		}
+		emitted = append(emitted, childEnv)
 		forkedIDs = append(forkedIDs, childID)
 	}
 
@@ -2132,19 +2206,22 @@ func (s *Store) ForkTask(ctx context.Context, workspaceID, sourceTaskID, mode st
 		FromSeq:       fromSeq,
 		Agents:        agents,
 	})
-	if _, err := s.appendTx(ctx, tx, core.EventEnvelope{
+	forkEnv, err := s.appendTx(ctx, tx, core.EventEnvelope{
 		WorkspaceID: workspaceID,
 		TaskID:      sourceTaskID,
 		Actor:       actor,
 		Taint:       inheritedTaint,
 		Type:        core.EventTaskForked,
 		Payload:     fp,
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
+	emitted = append(emitted, forkEnv)
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.fireAfterAppend(ctx, emitted...)
 	return forkedIDs, nil
 }
 

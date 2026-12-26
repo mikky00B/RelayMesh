@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
@@ -161,6 +162,60 @@ func TestOAuth21PKCEAndProtectedRemoteMCP(t *testing.T) {
 	tools, err := cs.ListTools(context.Background(), nil)
 	if err != nil || len(tools.Tools) != 10 {
 		t.Fatalf("expected 10 tools over OAuth MCP, got err=%v count=%d", err, len(tools.Tools))
+	}
+}
+
+func TestExtraVerifierWorkspaceBearerToken(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "extra.db"), "extra-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mcpSrv := mcpserver.New(store)
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+		return mcpSrv
+	}, &mcp.StreamableHTTPOptions{Stateless: true})
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	oauth := NewOAuthServer(OAuthConfig{
+		IssuerURL:   srv.URL,
+		ResourceURL: srv.URL + "/mcp",
+		Scopes:      []string{"mcp:tools"},
+		ExtraVerifier: func(_ context.Context, token string) (*auth.TokenInfo, error) {
+			if token == "rmtk_valid_ws_token" {
+				return &auth.TokenInfo{
+					Scopes:     []string{"mcp:tools"},
+					Expiration: time.Now().Add(time.Hour),
+					UserID:     "usr_1",
+				}, nil
+			}
+			return nil, auth.ErrInvalidToken
+		},
+	})
+	oauth.Mount(mux, mcpHandler)
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			req.Header.Set("Authorization", "Bearer rmtk_valid_ws_token")
+			return http.DefaultTransport.RoundTrip(req)
+		}),
+	}
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "workspace-token-client", Version: "1.0.0"}, nil)
+	cs, err := mcpClient.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   srv.URL + "/mcp",
+		HTTPClient: httpClient,
+	}, nil)
+	if err != nil {
+		t.Fatalf("workspace bearer token MCP connect failed: %v", err)
+	}
+	defer cs.Close()
+	tools, err := cs.ListTools(context.Background(), nil)
+	if err != nil || len(tools.Tools) != 10 {
+		t.Fatalf("expected 10 tools over workspace bearer token, got err=%v count=%d", err, len(tools.Tools))
 	}
 }
 

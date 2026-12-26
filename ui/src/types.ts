@@ -88,6 +88,45 @@ export interface EventEnvelope {
   payload: Record<string, unknown>;
 }
 
+export interface WorkspaceAgent {
+  workspace_id: string;
+  agent_id: string;
+  display_name: string;
+  driver: string;
+  wake_mode: string;
+  trust_tier: string;
+  role_prompt: string;
+  capabilities: string[];
+  created_at?: string;
+}
+
+export interface AgentsResponse {
+  workspace_id: string;
+  agents: WorkspaceAgent[];
+  built_in_drivers: AdapterManifest[];
+  public_url: string;
+  mcp_url: string;
+  sync_ws_url: string;
+}
+
+export interface UserDevice {
+  device_id: string;
+  owner_user_id: string;
+  pubkey_b64: string;
+  label: string;
+  created_at: string;
+}
+
+export interface WorkspaceToken {
+  token_id: string;
+  workspace_id: string;
+  owner_user_id: string;
+  name: string;
+  token_prefix: string;
+  created_at: string;
+  last_used_at?: string;
+}
+
 export interface OverviewResponse {
   workspace_id: string;
   stats: {
@@ -104,6 +143,7 @@ export interface OverviewResponse {
   open_gates: GateSummary[];
   resolved_gates: GateSummary[];
   adapters: AdapterManifest[];
+  workspace_agents?: WorkspaceAgent[];
   events: EventEnvelope[];
 }
 

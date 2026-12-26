@@ -1,4 +1,13 @@
-import type { ArtifactVersion, AuthStatus, OverviewResponse, WorkspaceItem } from './types';
+import type {
+  AgentsResponse,
+  ArtifactVersion,
+  AuthStatus,
+  OverviewResponse,
+  UserDevice,
+  WorkspaceAgent,
+  WorkspaceItem,
+  WorkspaceToken,
+} from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -161,6 +170,96 @@ export async function resolveGate(
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+}
+
+export async function fetchAgents(workspace: string): Promise<AgentsResponse> {
+  const res = await fetch(`/api/v1/agents?workspace=${encodeURIComponent(workspace)}`, {
+    credentials: 'same-origin',
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function saveAgent(payload: {
+  workspace_id: string;
+  agent_id: string;
+  display_name: string;
+  driver: string;
+  wake_mode?: string;
+  trust_tier?: string;
+  role_prompt?: string;
+  capabilities?: string[];
+}): Promise<WorkspaceAgent> {
+  const res = await fetch('/api/v1/agents', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function deleteAgent(workspace: string, agentId: string): Promise<void> {
+  const res = await fetch(
+    `/api/v1/agents/${encodeURIComponent(agentId)}?workspace=${encodeURIComponent(workspace)}`,
+    { method: 'DELETE', credentials: 'same-origin' }
+  );
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+}
+
+export async function fetchTokens(workspace: string): Promise<WorkspaceToken[]> {
+  const res = await fetch(`/api/v1/tokens?workspace=${encodeURIComponent(workspace)}`, {
+    credentials: 'same-origin',
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  const data = (await res.json()) as { tokens?: WorkspaceToken[] };
+  return data.tokens ?? [];
+}
+
+export async function createToken(workspaceId: string, name: string): Promise<{ token: string; record: WorkspaceToken }> {
+  const res = await fetch('/api/v1/tokens', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace_id: workspaceId, name }),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function deleteToken(workspace: string, tokenId: string): Promise<void> {
+  const res = await fetch(
+    `/api/v1/tokens/${encodeURIComponent(tokenId)}?workspace=${encodeURIComponent(workspace)}`,
+    { method: 'DELETE', credentials: 'same-origin' }
+  );
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+}
+
+export async function fetchDevices(): Promise<UserDevice[]> {
+  const res = await fetch('/api/v1/devices', { credentials: 'same-origin' });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  const data = (await res.json()) as { devices?: UserDevice[] };
+  return data.devices ?? [];
+}
+
+export async function registerDevice(payload: { device_key: string; label?: string }): Promise<UserDevice> {
+  const res = await fetch('/api/v1/devices', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function deleteDevice(deviceId: string): Promise<void> {
+  const res = await fetch(`/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
   });
   if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
 }

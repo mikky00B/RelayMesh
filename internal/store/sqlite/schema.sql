@@ -175,3 +175,39 @@ CREATE TABLE IF NOT EXISTS auth_challenges (
 );
 
 CREATE INDEX IF NOT EXISTS idx_auth_challenges_email ON auth_challenges (email, created_at);
+
+CREATE TABLE IF NOT EXISTS workspace_agents (
+  workspace_id      TEXT NOT NULL,
+  agent_id          TEXT NOT NULL,
+  display_name      TEXT NOT NULL,
+  driver            TEXT NOT NULL,
+  wake_mode         TEXT NOT NULL,
+  trust_tier        TEXT NOT NULL,
+  role_prompt       TEXT NOT NULL DEFAULT '',
+  capabilities_json TEXT NOT NULL DEFAULT '[]',
+  created_at        TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_devices (
+  device_id     TEXT PRIMARY KEY,
+  owner_user_id TEXT NOT NULL,
+  pubkey_b64    TEXT NOT NULL,
+  label         TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_devices_owner ON user_devices (owner_user_id);
+
+CREATE TABLE IF NOT EXISTS workspace_tokens (
+  token_id      TEXT PRIMARY KEY,
+  workspace_id  TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  token_prefix  TEXT NOT NULL,
+  token_hash    TEXT NOT NULL UNIQUE,
+  created_at    TEXT NOT NULL,
+  last_used_at  TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_tokens_ws ON workspace_tokens (workspace_id);

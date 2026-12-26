@@ -68,6 +68,18 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/workspaces", h.handleCreateWorkspace)
 	mux.HandleFunc("POST /api/v1/demo/seed", h.handleSeedDemo)
 
+	mux.HandleFunc("GET /api/v1/agents", h.handleListAgents)
+	mux.HandleFunc("POST /api/v1/agents", h.handleUpsertAgent)
+	mux.HandleFunc("DELETE /api/v1/agents/{agent_id}", h.handleDeleteAgent)
+
+	mux.HandleFunc("GET /api/v1/tokens", h.handleListTokens)
+	mux.HandleFunc("POST /api/v1/tokens", h.handleCreateToken)
+	mux.HandleFunc("DELETE /api/v1/tokens/{token_id}", h.handleDeleteToken)
+
+	mux.HandleFunc("GET /api/v1/devices", h.handleListDevices)
+	mux.HandleFunc("POST /api/v1/devices", h.handleRegisterDevice)
+	mux.HandleFunc("DELETE /api/v1/devices/{device_id}", h.handleDeleteDevice)
+
 	mux.HandleFunc("GET /api/v1/overview", h.handleOverview)
 	mux.HandleFunc("GET /api/v1/events", h.handleEvents)
 	mux.HandleFunc("GET /api/v1/artifacts/{artifact_id}/versions", h.handleArtifactVersions)
@@ -391,6 +403,7 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 	openGates, _ := h.store.ListGates(ctx, ws, "open")
 	resolvedGates, _ := h.store.ListGates(ctx, ws, "resolved")
 	events, _ := h.store.ListEventsSince(ctx, ws, 0, 200)
+	wsAgents, _ := h.store.ListWorkspaceAgents(ctx, ws)
 
 	manifests := make([]adapter.Manifest, 0)
 	if h.reg != nil {
@@ -400,16 +413,233 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"workspace_id":   ws,
-		"stats":          stats,
-		"tasks":          tasks,
-		"artifacts":      artifacts,
-		"leases":         leases,
-		"open_gates":     openGates,
-		"resolved_gates": resolvedGates,
-		"adapters":       manifests,
-		"events":         events,
+		"workspace_id":     ws,
+		"stats":            stats,
+		"tasks":            tasks,
+		"artifacts":        artifacts,
+		"leases":           leases,
+		"open_gates":       openGates,
+		"resolved_gates":   resolvedGates,
+		"adapters":         manifests,
+		"workspace_agents": wsAgents,
+		"events":           events,
 	})
+}
+
+func (h *Handler) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
+		return
+	}
+	agents, err := h.store.ListWorkspaceAgents(r.Context(), ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	manifests := make([]adapter.Manifest, 0)
+	if h.reg != nil {
+		for _, a := range h.reg.All() {
+			manifests = append(manifests, a.Manifest())
+		}
+	}
+	baseURL := h.magicLinkBaseURL(r)
+	wsURL := strings.Replace(strings.Replace(baseURL, "https://", "wss://", 1), "http://", "ws://", 1) + "/sync/ws"
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id":     ws,
+		"agents":           agents,
+		"built_in_drivers": manifests,
+		"public_url":       baseURL,
+		"mcp_url":          baseURL + "/mcp",
+		"sync_ws_url":      wsURL,
+	})
+}
+
+func (h *Handler) handleUpsertAgent(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID  string   `json:"workspace_id"`
+		AgentID      string   `json:"agent_id"`
+		DisplayName  string   `json:"display_name"`
+		Driver       string   `json:"driver"`
+		WakeMode     string   `json:"wake_mode"`
+		TrustTier    string   `json:"trust_tier"`
+		RolePrompt   string   `json:"role_prompt"`
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	if _, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID); !ok {
+		return
+	}
+	if req.WakeMode == "" && h.reg != nil {
+		if drv, ok := h.reg.Get(req.Driver); ok {
+			req.WakeMode = string(drv.Manifest().WakeMode)
+			if req.TrustTier == "" {
+				req.TrustTier = string(drv.Manifest().DefaultTrustTier)
+			}
+		}
+	}
+	saved, err := h.store.UpsertWorkspaceAgent(r.Context(), sqlite.WorkspaceAgent{
+		WorkspaceID:  req.WorkspaceID,
+		AgentID:      req.AgentID,
+		DisplayName:  req.DisplayName,
+		Driver:       req.Driver,
+		WakeMode:     req.WakeMode,
+		TrustTier:    req.TrustTier,
+		RolePrompt:   req.RolePrompt,
+		Capabilities: req.Capabilities,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (h *Handler) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowWriteWorkspace(w, r, ws); !ok {
+		return
+	}
+	if err := h.store.DeleteWorkspaceAgent(r.Context(), ws, r.PathValue("agent_id")); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowWriteWorkspace(w, r, ws); !ok {
+		return
+	}
+	tokens, err := h.store.ListWorkspaceTokens(r.Context(), ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspace_id": ws, "tokens": tokens})
+}
+
+func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		Name        string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	raw, err := generateMagicToken()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to generate token")
+		return
+	}
+	fullToken := "rmtk_" + raw
+	prefix := fullToken[:12] + "…"
+	rec, err := h.store.CreateWorkspaceToken(r.Context(), req.WorkspaceID, p.UserID, req.Name, prefix, hashToken(fullToken))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"token": fullToken, "record": rec})
+}
+
+func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowWriteWorkspace(w, r, ws); !ok {
+		return
+	}
+	if err := h.store.DeleteWorkspaceToken(r.Context(), ws, r.PathValue("token_id")); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	devices, err := h.store.ListUserDevices(r.Context(), p.UserID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+}
+
+func (h *Handler) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var req struct {
+		DeviceKey string `json:"device_key"`
+		DeviceID  string `json:"device_id"`
+		PubkeyB64 string `json:"pubkey_b64"`
+		Label     string `json:"label"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	deviceID := strings.TrimSpace(req.DeviceID)
+	pubkey := strings.TrimSpace(req.PubkeyB64)
+	if raw := strings.TrimSpace(req.DeviceKey); raw != "" {
+		parts := strings.SplitN(raw, "=", 2)
+		if len(parts) != 2 {
+			writeErr(w, http.StatusBadRequest, "device_key must be formatted as DeviceID=Base64PublicKey")
+			return
+		}
+		deviceID = strings.TrimSpace(parts[0])
+		pubkey = strings.TrimSpace(parts[1])
+	}
+	rec, err := h.store.UpsertUserDevice(r.Context(), p.UserID, deviceID, pubkey, req.Label)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, rec)
+}
+
+func (h *Handler) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if err := h.store.DeleteUserDevice(r.Context(), p.UserID, r.PathValue("device_id")); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {

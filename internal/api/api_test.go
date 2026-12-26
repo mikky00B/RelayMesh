@@ -3,6 +3,9 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -383,4 +386,66 @@ func TestEmailOTPMagicLinkAndMultiUserIsolation(t *testing.T) {
 	if len(bobList.Workspaces) != 1 || bobList.Workspaces[0] != bobAuth.DefaultWorkspace {
 		t.Fatalf("expected only bob's personal workspace, got %+v", bobList.Workspaces)
 	}
+
+	// Agents & Tokens CRUD + cross-user isolation
+	r = doReq(http.MethodPost, "/api/v1/agents", `{"workspace_id":"`+aliceAuth.DefaultWorkspace+`","agent_id":"codex","display_name":"OpenAI Codex","driver":"codex","role_prompt":"Build backend"}`, aliceCookie)
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 adding agent, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Bob cannot read or mutate Alice's tokens or mutate Alice's agents
+	r = doReq(http.MethodGet, "/api/v1/tokens?workspace="+aliceAuth.DefaultWorkspace, "", bobCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for bob reading alice tokens, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+	r = doReq(http.MethodDelete, "/api/v1/agents/codex?workspace="+aliceAuth.DefaultWorkspace, "", bobCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for bob deleting alice agent, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Alice generates and revokes a scoped MCP token
+	r = doReq(http.MethodPost, "/api/v1/tokens", `{"workspace_id":"`+aliceAuth.DefaultWorkspace+`","name":"ChatGPT Web"}`, aliceCookie)
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating token, got %d", r.StatusCode)
+	}
+	var tokOut struct {
+		Token  string                `json:"token"`
+		Record sqlite.WorkspaceToken `json:"record"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&tokOut)
+	r.Body.Close()
+	if !strings.HasPrefix(tokOut.Token, "rmtk_") {
+		t.Fatalf("unexpected token prefix: %q", tokOut.Token)
+	}
+
+	// Alice registers an Ed25519 device key
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	devKey := "laptop-a=" + base64.StdEncoding.EncodeToString(pub)
+	r = doReq(http.MethodPost, "/api/v1/devices", `{"device_key":"`+devKey+`","label":"Main Laptop"}`, aliceCookie)
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 registering device, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Bob cannot hijack Alice's device_id
+	r = doReq(http.MethodPost, "/api/v1/devices", `{"device_key":"`+devKey+`","label":"Hijack"}`, bobCookie)
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on device hijack attempt, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Alice deletes her token and agent cleanly
+	r = doReq(http.MethodDelete, "/api/v1/tokens/"+tokOut.Record.TokenID+"?workspace="+aliceAuth.DefaultWorkspace, "", aliceCookie)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 revoking token, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+	r = doReq(http.MethodDelete, "/api/v1/agents/codex?workspace="+aliceAuth.DefaultWorkspace, "", aliceCookie)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting agent, got %d", r.StatusCode)
+	}
+	r.Body.Close()
 }

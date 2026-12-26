@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -14,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 
@@ -150,6 +153,21 @@ func main() {
 				}, &mcp.StreamableHTTPOptions{Stateless: true})
 			}
 
+			if uiStore != nil && databaseURL != "" {
+				// Mirror Cloud Web UI, MCP, and A2A writes up to Postgres so local relayd daemons pull them within seconds.
+				uiStore.SetAfterAppendHook(func(_ context.Context, env core.EventEnvelope) {
+					mirrorEnv := env
+					mirrorEnv.Seq = 0
+					go func() {
+						syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer cancel()
+						if _, err := store.Append(syncCtx, mirrorEnv); err != nil {
+							slog.Warn("mirror event to postgres failed", "event_id", env.EventID, "err", err)
+						}
+					}()
+				})
+			}
+
 			notifier := buildNotifierFromEnv()
 			briefs := notify.NewBriefQueue()
 			deviceKeys := parseDevicePubKeys(devicePubkeysRaw)
@@ -157,14 +175,21 @@ func main() {
 			hub := syncpkg.NewHub(store, syncpkg.HubConfig{
 				AllowUnverified: allowDevSync,
 				LookupDeviceKey: func(deviceID string) (ed25519.PublicKey, bool) {
-					k, ok := deviceKeys[deviceID]
-					return k, ok
+					if k, ok := deviceKeys[deviceID]; ok {
+						return k, true
+					}
+					if uiStore != nil {
+						lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						defer cancel()
+						return uiStore.LookupDevicePublicKey(lookupCtx, deviceID)
+					}
+					return nil, false
 				},
 				OnEvent: func(evCtx context.Context, env core.EventEnvelope) {
 					if databaseURL != "" && uiStore != nil {
 						mirrorEnv := env
 						mirrorEnv.Seq = 0
-						_, _ = uiStore.Append(evCtx, mirrorEnv)
+						_, _ = uiStore.AppendMirror(evCtx, mirrorEnv)
 					}
 					switch env.Type {
 					case core.EventGateTriggered:
@@ -241,6 +266,22 @@ func main() {
 				ResourceURL:  strings.TrimRight(publicURL, "/") + "/mcp",
 				ResourceName: "RelayMesh Cloud MCP",
 				Scopes:       []string{"mcp:tools"},
+				ExtraVerifier: func(vCtx context.Context, token string) (*auth.TokenInfo, error) {
+					if uiStore == nil || !strings.HasPrefix(token, "rmtk_") {
+						return nil, auth.ErrInvalidToken
+					}
+					sum := sha256.Sum256([]byte(token))
+					rec, ok, err := uiStore.VerifyWorkspaceToken(vCtx, hex.EncodeToString(sum[:]))
+					if err != nil || !ok {
+						return nil, auth.ErrInvalidToken
+					}
+					return &auth.TokenInfo{
+						Scopes:     []string{"mcp:tools"},
+						Expiration: time.Now().Add(time.Hour),
+						UserID:     rec.OwnerUserID,
+						Extra:      map[string]any{"workspace_id": rec.WorkspaceID},
+					}, nil
+				},
 			})
 			oauth.Mount(mux, mcpHandler)
 			mux.Handle("/sync/ws", hub)

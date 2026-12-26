@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bot,
   CheckCircle2,
   Eye,
   FileDiff,
@@ -24,6 +25,7 @@ import {
   resolveGate,
   seedDemoWorkspace,
 } from './api';
+import { AgentsPanel } from './components/AgentsPanel';
 import { ArtifactDiff } from './components/ArtifactDiff';
 import { EventTimeline } from './components/EventTimeline';
 import { GateInbox } from './components/GateInbox';
@@ -32,9 +34,9 @@ import { LoginView } from './components/LoginView';
 import { TaskDAG } from './components/TaskDAG';
 import type { AuthStatus, OverviewResponse, WorkspaceItem } from './types';
 
-type TabKey = 'dag' | 'gates' | 'artifacts' | 'timeline';
+type TabKey = 'dag' | 'gates' | 'artifacts' | 'timeline' | 'agents';
 
-const TAB_ORDER: TabKey[] = ['dag', 'gates', 'artifacts', 'timeline'];
+const TAB_ORDER: TabKey[] = ['dag', 'gates', 'artifacts', 'timeline', 'agents'];
 
 function normalizeRoute(pathname: string): '/' | '/demo' | '/app' {
   if (pathname.startsWith('/demo')) return '/demo';
@@ -430,6 +432,7 @@ export default function App() {
     },
     { key: 'artifacts', label: 'Artifact Diffs', icon: <FileDiff className="h-3.5 w-3.5" />, badge: data?.artifacts.length },
     { key: 'timeline', label: 'Time-Travel Replay', icon: <History className="h-3.5 w-3.5" />, badge: data?.events.length },
+    { key: 'agents', label: 'Agents & Connect', icon: <Bot className="h-3.5 w-3.5" />, badge: data?.workspace_agents?.length },
   ];
 
   const metrics = [
@@ -494,11 +497,12 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => wsDialogRef.current?.showModal()}
-                    title="New workspace"
+                    title="Create new workspace"
                     aria-label="New workspace"
-                    className="rm-btn rounded-md border border-zinc-800 bg-[#111114] p-1 text-zinc-400 hover:bg-[#18181b] hover:text-zinc-100 cursor-pointer"
+                    className="rm-btn inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-[#111114] px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-[#18181b] hover:text-zinc-100 cursor-pointer"
                   >
-                    <FolderPlus className="h-3.5 w-3.5" />
+                    <FolderPlus className="h-3.5 w-3.5 text-emerald-400" />
+                    <span className="hidden md:inline">Workspace</span>
                   </button>
                 )}
               </div>
@@ -696,7 +700,7 @@ export default function App() {
           <p className="hidden md:flex items-center gap-1.5 text-[11px] text-zinc-500">
             Press
             <kbd className="rounded border border-zinc-800 bg-[#111114] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-              1–4
+              1–5
             </kbd>
             to switch views
           </p>
@@ -728,6 +732,15 @@ export default function App() {
           )}
           {tab === 'timeline' && (
             <EventTimeline events={data?.events ?? []} onReplay={handleReplay} readOnly={isReadOnlyDemo} />
+          )}
+          {tab === 'agents' && (
+            <AgentsPanel
+              workspace={activeWorkspace}
+              readOnly={isReadOnlyDemo}
+              onChanged={() => void load()}
+              onNotify={notify}
+              onError={setError}
+            />
           )}
         </section>
       </main>
@@ -800,11 +813,21 @@ export default function App() {
                   onChange={(e) => setPreferredAgent(e.target.value)}
                   className="w-full rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 text-sm text-zinc-100 focus:border-emerald-500"
                 >
-                  <option value="codex">codex (push_cli)</option>
-                  <option value="zcode">zcode (push_cli)</option>
-                  <option value="antigravity">antigravity (push_rpc)</option>
-                  <option value="muse">muse (push_cli)</option>
-                  <option value="mcp-generic">mcp-generic (pull)</option>
+                  {(data?.workspace_agents?.length ?? 0) > 0 ? (
+                    data!.workspace_agents!.map((a) => (
+                      <option key={a.agent_id} value={a.agent_id}>
+                        {a.display_name} ({a.wake_mode})
+                      </option>
+                    ))
+                  ) : (
+                    <>
+                      <option value="codex">codex (push_cli)</option>
+                      <option value="zcode">zcode (push_cli)</option>
+                      <option value="antigravity">antigravity (push_rpc)</option>
+                      <option value="muse">muse (push_cli)</option>
+                      <option value="mcp-generic">mcp-generic (pull)</option>
+                    </>
+                  )}
                 </select>
               </div>
               <div className="space-y-1.5">
