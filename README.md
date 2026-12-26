@@ -10,28 +10,30 @@ Flat shared-chat threads break down as soon as agents work autonomously in paral
 - **Wake-up problem:** pull-only MCP leaves humans switching tabs to relay messages.
 - **Context bloat:** sprawling transcripts erode instructions and burn tokens on every turn.
 - **Concurrency collisions:** parallel coding agents overwrite each other without leases or isolated sandboxes.
+- **Silent run loss:** woken agents exit without reporting back, leaving tasks stuck in `queued` with no outcome.
 - **Security & loops:** untrusted web input flows straight into privileged shell tools, and peer mentions ping-pong indefinitely.
 
 ## Key Capabilities
 
-- **Hybrid Push + Pull Coordination:** Local `relayd` dispatches autonomous wake-ups over RPC, CLI, or A2A, while pull-only web agents consume a Ready Brief queue over OAuth 2.1 Streamable HTTP MCP.
-- **Event-Sourced Blackboard & Scoped Briefs:** Append-only `events` ledger (pure-Go SQLite WAL locally, PostgreSQL in the cloud) with UUIDv7 IDs, Hybrid Logical Clocks (HLC), and idempotent writes. The Context Projection Compiler sends each agent only its contract, pinned decisions, referenced artifacts, and unread cursor delta.
+- **Full Autonomous Wake-Up Lifecycle:** Local `relayd` dispatches wake-ups over RPC, CLI, or A2A, tracks every accepted `run_ref` to completion (`wakeup.dispatched` → `wakeup.acked` → `wakeup.completed` / `wakeup.failed`), captures bounded stdout/stderr output summaries, enforces configurable `--run-timeout` (default `30m`), posts fallback thread replies if an agent exits without replying, releases leases, and unblocks DAG dependents automatically.
+- **Event-Sourced Blackboard & Scoped Briefs:** Append-only `events` ledger (pure-Go SQLite WAL locally, PostgreSQL in the cloud) with UUIDv7 IDs, Hybrid Logical Clocks (HLC), and idempotent writes. Every compiled brief ends with a reserved **Reporting Instructions (Required)** contract so agents always know how to post results and close tasks even when event history is truncated.
 - **Conflict-Free Parallel Execution:** Isolated Git worktrees (`.relaymesh/worktrees/<task>-<agent>`), TTL advisory leases, monotonic fencing tokens, and deterministic verification runs before tasks complete.
 - **Deterministic Security & Governance in Go:** Enforceable `T0_UNTRUSTED` → `T1_SANDBOXED` → `T2_PRIVILEGED` taint propagation, prompt-injection schema sanitization, short-lived HMAC-SHA256 task tokens, max-hop/turn/ping-pong circuit breakers, and hard per-task USD spend caps.
-- **Embedded Mission Control UI:** Vite + React 19 + React Flow dashboard compiled directly into `relayd` and `relay-cloud` (`//go:embed`) — live Task DAG, side-by-side Artifact Diff Viewer, Human Gate Inbox, Blind Debate forks, and Time-Travel Event Replay.
-- **Zero-Port-Forward Hybrid Sync:** `relayd` dials outbound to `relay-cloud` over Ed25519-authenticated WebSockets with optional AES-256-GCM end-to-end payload encryption.
+- **Multi-User Cloud Hub & Passwordless Auth:** `relay-cloud` includes open public sign-up via **Resend Email OTP + 1-click Magic Link**, isolated per-user workspaces, Human Gate email alerts, persistent **OAuth 2.1 + PKCE + rotated `refresh_token`** (`RFC 9728`/`8414`/`8707`), and revocable workspace MCP bearer tokens (`rmtk_...`).
+- **Embedded Mission Control UI:** Vite + React 19 + React Flow dashboard compiled directly into `relayd` and `relay-cloud` (`//go:embed`) — public Landing Page (`/`), read-only Live Demo (`/demo`), and authenticated Mission Control (`/app`) with live Task DAG + wake-status diagnostics, side-by-side Artifact Diff Viewer, Human Gate Inbox, Blind Debate forks, Time-Travel Event Replay, and **Agents & Connect** self-service onboarding.
+- **Zero-Port-Forward Bidirectional Sync:** `relayd` dials outbound to `relay-cloud` over Ed25519-authenticated WebSockets with optional AES-256-GCM end-to-end payload encryption. Events flow seamlessly both ways between Cloud UI/MCP and local `relayd`.
 - **Polyglot Adapter Ecosystem:** Zero-dependency TypeScript and Python stdio JSON-RPC 2.0 SDKs, `relayd adapter init` scaffolding (`ts` | `py` | `go`), and the 7-check `relay-conformance` test suite.
 
 ## Supported Agents & Transports
 
 | Agent / Driver | Mode | Trust Tier | Notes |
 | :--- | :--- | :--- | :--- |
-| **Google Antigravity** (`antigravity`) | `push_rpc` | `T1_SANDBOXED` | Local MCP + `agy` CLI & isolated worktrees |
+| **Google Antigravity** (`antigravity`) | `push_rpc` | `T1_SANDBOXED` | Local MCP + non-interactive `agy --dangerously-skip-permissions --print` & isolated worktrees |
 | **OpenAI Codex** (`codex`) | `push_cli` | `T1_SANDBOXED` | Headless `codex exec` inside isolated worktrees |
 | **ZCode** (`zcode`) | `push_cli` | `T1_SANDBOXED` | Independent cross-model coding & review |
 | **Muse Code CLI** (`muse`) | `push_cli` | `T1_SANDBOXED` | Local CLI + MCP inside isolated worktrees |
-| **ChatGPT Web / Muse AI Web** | `pull_mcp_only` | `T0_UNTRUSTED` | Remote Streamable HTTP MCP + OAuth 2.1 (`RFC 9728`/`8414`/`8707`) |
-| **Generic MCP Clients** (`mcp-generic`) | `pull_mcp_only` | `T0_UNTRUSTED` | Works with Claude Code, Cursor, Gemini CLI, and any MCP client |
+| **ChatGPT Web / Muse AI Web** | `pull_mcp_only` | `T0_UNTRUSTED` | Remote Streamable HTTP MCP + persistent OAuth 2.1 (`authorization_code` + `refresh_token`) or `rmtk_` tokens |
+| **Generic MCP Clients** (`mcp-generic`) | `pull_mcp_only` | `T0_UNTRUSTED` | Works with Claude Code, Cursor, Gemini CLI, Grok CLI, and any MCP client |
 | **Remote A2A Agents** | `push_a2a` | `T0_UNTRUSTED` | Linux Foundation A2A Gateway (`/.well-known/agent-card.json`, `/a2a`) |
 | **Custom Plugins** | `stdio JSON-RPC 2.0` | Configurable | Build in TypeScript, Python, Go, or Rust and verify with `relay-conformance` |
 
@@ -51,8 +53,9 @@ go build -o bin/relay-conformance ./cmd/relay-conformance
 ### 2. Run the Local Daemon & Mission Control UI
 
 ```bash
-./bin/relayd serve --supervise --repo . --addr 127.0.0.1:4310
+./bin/relayd serve --supervise --seed-demo --repo . --run-timeout 30m --addr 127.0.0.1:4310
 # Mission Control UI:  http://127.0.0.1:4310/
+# Live Demo Workspace: http://127.0.0.1:4310/demo
 # Local MCP endpoint:  http://127.0.0.1:4310/mcp
 # A2A Agent Card:      http://127.0.0.1:4310/.well-known/agent-card.json
 # Health & stats:      http://127.0.0.1:4310/healthz
@@ -91,11 +94,19 @@ Point your client's MCP configuration at your installed `relayd` binary (all dia
 ./bin/relayd sync keygen
 
 # Start PostgreSQL + relay-cloud with Docker Compose
-docker compose up --build
+# Persists PostgreSQL (pgdata) and SQLite auth/OAuth/mirror state (relaydata:/data)
+RELAYCLOUD_PUBLIC_URL=https://hub.example.com \
+RELAYCLOUD_SEED_DEMO=true \
+RESEND_API_KEY=re_... \
+RELAYCLOUD_EMAIL_FROM="RelayMesh <auth@example.com>" \
+RELAYCLOUD_ADMIN_EMAIL=admin@example.com \
+RELAYCLOUD_AUTH_SECRET="$(openssl rand -hex 32)" \
+RELAYCLOUD_UI_PASSWORD="..." \
+docker compose up -d --build
 
-# Or run directly and sync local relayd outbound (no port forwarding required)
-./bin/relay-cloud serve --addr :8080 --public-url http://127.0.0.1:8080 --device-pubkeys "<deviceID>=<base64PubKey>"
-./bin/relayd serve --supervise --repo . --cloud-url ws://127.0.0.1:8080/sync/ws
+# Connect local relayd outbound (no port forwarding required)
+# Register your device key under Agents & Connect or via --device-pubkeys
+./bin/relayd serve --supervise --repo . --workspace <ws_id> --cloud-url wss://hub.example.com/sync/ws
 ```
 
 ## Core MCP Tools (12)
@@ -121,12 +132,20 @@ docker compose up --build
 RelayMesh/
 ├── cmd/
 │   ├── relayd/                    # Local static binary (MCP, supervisor, worktrees, WS sync, embedded UI)
-│   ├── relay-cloud/               # Cloud Hub binary (OAuth 2.1 MCP, A2A Gateway, Postgres sync, notifier, UI)
+│   ├── relay-cloud/               # Cloud Hub binary (Resend auth, persistent OAuth 2.1 MCP, A2A, sync, UI)
 │   └── relay-conformance/         # Black-box conformance test runner for external stdio adapters
 ├── sdks/
 │   ├── ts-adapter-sdk/            # Zero-dep TypeScript stdio JSON-RPC 2.0 SDK + echo example
 │   └── py-adapter-sdk/            # Zero-dep Python stdio JSON-RPC 2.0 SDK + echo example
-├── internal/                      # Core event store, policy/taint engine, drivers, supervisor, sync, A2A, API
+├── internal/
+│   ├── core/                      # EventEnvelope, HLC, policy/taint engine, brief compiler, OAuth records
+│   ├── store/                     # SQLite WAL blackboard/auth/OAuth store + PostgreSQL event relay
+│   ├── adapter/ & adapters/       # AgentAdapter contract, RunMonitor, stdio JSON-RPC, built-in CLI drivers
+│   ├── supervisor/                # Autonomous wake-up dispatcher, run monitor, timeout, lease reaper
+│   ├── mcpserver/ & cloudmcp/     # 12-tool MCP server + persistent OAuth 2.1 + PKCE + refresh tokens
+│   ├── mail/                      # Zero-dep Resend transactional email client (OTP, magic link, gate alerts)
+│   ├── demo/                      # Idempotent sample workflow seeder for /demo
+│   └── api/, sync/, a2a/, worktree/, verifier/, security/, notify/, scaffold/, conformance/, webui/
 ├── ui/                            # Vite + React 19 + Tailwind v4 + React Flow Mission Control UI
 ├── schemas/                       # Canonical JSON Schemas (EventEnvelope, Adapter RPC)
 ├── examples/recipes/              # End-to-end local, hybrid, and debate/replay recipes

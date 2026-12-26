@@ -10,7 +10,7 @@
     "id": { "type": ["integer", "string"] },
     "method": {
       "type": "string",
-      "enum": ["probe", "register", "wake", "cancel", "teardown"]
+      "enum": ["probe", "register", "wake", "run_status", "cancel", "teardown"]
     },
     "params": { "type": "object" }
   },
@@ -61,6 +61,18 @@
         "accepted": { "type": "boolean" },
         "run_ref": { "type": "string" },
         "fallback_reason": { "type": "string" }
+      }
+    },
+    "RunOutcome": {
+      "type": "object",
+      "required": ["run_ref", "status"],
+      "properties": {
+        "run_ref": { "type": "string" },
+        "status": { "type": "string", "enum": ["running", "completed", "failed", "timed_out", "cancelled"] },
+        "reason": { "type": "string" },
+        "exit_code": { "type": "integer" },
+        "duration_ms": { "type": "integer" },
+        "output_summary": { "type": "string" }
       }
     }
   }

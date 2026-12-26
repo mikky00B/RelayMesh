@@ -19,7 +19,19 @@ Every actor and artifact carries one of three monotonic trust tiers:
 
 - **Max Hops / Max Turns:** `EvaluateHandoff` blocks unbounded delegation chains.
 - **Ping-Pong Deadlock Detection:** detects repetitive back-and-forth handoffs between agents and escalates to a Human Gate.
+- **Run Timeouts:** the wake-up supervisor cancels stalled runs exceeding `--run-timeout` (default `30m`), emits `wakeup.failed` (`reason: "timeout"`), and releases active task leases.
 - **Spend Caps:** `RecordTaskSpend` tracks cumulative USD cost per task and trips a hard `budget_exceeded` gate when exceeded.
+
+## Multi-User Authentication & Workspace Isolation (`internal/api/auth.go`, `internal/store/sqlite/auth.go`)
+
+- **Passwordless Email OTP + Magic Link (Resend):** generates cryptographically random 6-digit OTPs and 32-byte magic tokens, storing **only SHA-256 hashes** in `auth_challenges`.
+  - 10-minute expiry, max 5 OTP verification attempts per challenge, constant-time hash comparison (`subtle.ConstantTimeCompare`), single-use consumption invalidating both OTP and Magic Link together.
+  - Per-IP and per-email sliding-window rate limits on code requests (`10` per IP / `5` per email per 10 minutes) and login failure throttling.
+- **Session Cookies:** signed HMAC-SHA256 cookies (`relaymesh_session`) with 7-day TTL and `HttpOnly; SameSite=Lax; Secure` attributes (with `Secure` set automatically over HTTPS).
+- **Per-User Workspace Isolation:**
+  - Public sign-up accounts receive role `member` and an isolated personal workspace (`ws_*`).
+  - `member` requests are strictly scoped to workspaces owned in `user_workspaces` (plus read-only `GET` access to `/demo`); reading or mutating `default`, `/demo` writes, or another user's workspace returns `403 Forbidden`.
+  - Optional `RELAYCLOUD_ADMIN_EMAIL` and `RELAYCLOUD_UI_PASSWORD` provide operator/admin access.
 
 ## Scoped Per-Task Tokens (`internal/security/tokens.go`)
 
@@ -42,9 +54,10 @@ Before `T0_UNTRUSTED` JSON outputs cross into privileged steps, `SanitizeJSON`:
 ## Hybrid Sync & Transport Security
 
 - **Zero inbound ports** on developer laptops: `relayd` dials outbound to `relay-cloud`.
-- **Ed25519 device signatures** authenticate WebSocket sync sessions.
+- **Ed25519 device signatures** authenticate WebSocket sync sessions. Self-service registered keys in `user_devices` reject hijacking of any `device_id` already owned by another account.
 - **Optional AES-256-GCM E2E encryption** (`--sync-e2e-key`) encrypts event payloads end-to-end before leaving the local daemon.
-- **OAuth 2.1 + PKCE (S256)** with `RFC 9728` / `RFC 8414` / `RFC 8707` protects remote Streamable HTTP MCP endpoints.
+- **Persistent OAuth 2.1 + PKCE (S256)** (`RFC 9728` / `RFC 8414` / `RFC 8707`) protects remote Streamable HTTP MCP endpoints. Clients persist in `oauth_clients`; **SHA-256 hashes** of 24h access tokens (`rmat_...`) and 90-day rotating refresh tokens (`rmrt_...`) persist in `oauth_tokens`, and reused rotated refresh tokens are rejected (`400`).
+- **Scoped Workspace MCP Tokens (`rmtk_...`):** shown once at creation, stored as SHA-256 hashes in `workspace_tokens`, and revocable per workspace from **Agents & Connect**.
 - **Stdio cleanliness:** `relayd mcp` and external adapters log strictly to `stderr`; never emit diagnostics to `stdout`.
 
 ## Reporting Vulnerabilities

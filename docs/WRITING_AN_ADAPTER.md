@@ -19,7 +19,7 @@ Or use the SDKs directly:
 - TypeScript: [`sdks/ts-adapter-sdk`](../sdks/ts-adapter-sdk/README.md)
 - Python: [`sdks/py-adapter-sdk`](../sdks/py-adapter-sdk/README.md)
 
-## 2. The 5 Required JSON-RPC Methods
+## 2. JSON-RPC Methods
 
 Every request is a single JSON line on `stdin`:
 
@@ -29,13 +29,16 @@ Every request is a single JSON line on `stdin`:
 
 Every response is a single JSON line on `stdout`:
 
-| Method | Purpose | Expected `result` |
-| :--- | :--- | :--- |
-| `probe` | Check if the agent harness is installed and reachable | `{"available": true, "details": "ready"}` |
-| `register` | Return the adapter `Manifest` | `id`, `adapter_name`, `display_name`, `version`, `wake_mode`, `default_trust_tier` |
-| `wake` | Start or idempotently acknowledge a task wake-up | `{"accepted": true, "run_ref": "..."}` or `{"accepted": false, "fallback_reason": "..."}` |
-| `cancel` | Cancel an active `run_ref` (must succeed cleanly for unknown refs) | `{"ok": true}` |
-| `teardown` | Release resources cleanly and exit | `{"ok": true}` |
+| Method | Required | Purpose | Expected `result` |
+| :--- | :--- | :--- | :--- |
+| `probe` | Yes | Check if the agent harness is installed and reachable | `{"available": true, "details": "ready"}` |
+| `register` | Yes | Return the adapter `Manifest` | `id`, `adapter_name`, `display_name`, `version`, `wake_mode`, `default_trust_tier` |
+| `wake` | Yes | Start or idempotently acknowledge a task wake-up | `{"accepted": true, "run_ref": "..."}` or `{"accepted": false, "fallback_reason": "..."}` |
+| `run_status` | Optional | Report running or terminal outcome for an accepted `run_ref` | `{"run_ref": "...", "status": "completed\|failed\|timed_out\|cancelled", "exit_code": 0, "duration_ms": 1200, "output_summary": "..."}` |
+| `cancel` | Yes | Cancel an active `run_ref` (must succeed cleanly for unknown refs) | `{"ok": true}` |
+| `teardown` | Yes | Release resources cleanly and exit | `{"ok": true}` |
+
+When `run_status` is implemented, the RelayMesh supervisor polls it until a terminal status (`completed`, `failed`, `timed_out`, or `cancelled`) is returned and records `wakeup.completed` or `wakeup.failed` automatically. If a plugin responds with JSON-RPC method-not-found (`-32601`), the supervisor falls back to monitoring blackboard task state and enforcing `--run-timeout`.
 
 ## 3. Protocol Rules
 
@@ -44,6 +47,7 @@ Every response is a single JSON line on `stdout`:
 3. **Make `wake` idempotent.** Re-sending the same `wakeup_id` must return the same `run_ref`.
 4. **Return `fallback_reason` if declining a wake-up.** For `pull_mcp_only` agents, return `{"accepted": false, "fallback_reason": "pull_mcp_only"}`.
 5. **Handle unknown `cancel` refs gracefully.** Never crash or return an error for an already-finished or nonexistent `run_ref`.
+6. **Honor the brief's Reporting Instructions.** Woken agents should call `thread_post` (and `artifact_patch` for deliverables) followed by `task_complete` or `task_fail` before exiting.
 
 ## 4. Verify with `relay-conformance`
 
