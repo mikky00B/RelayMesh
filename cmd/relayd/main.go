@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -72,10 +73,12 @@ func main() {
 	var uiPassword string
 	var repoRoot string
 	var serveWorkspace string
+	var serveWorkspaces string
 	var cloudURL string
 	var deviceKeyPath string
 	var syncE2EKeyB64 string
 	var runTimeout time.Duration
+	var worktreeRetention time.Duration
 	defaultKeyPath := filepath.Join(home, ".relaymesh", "device_key.json")
 	serveCmd := &cobra.Command{
 		Use:   "serve",
@@ -86,6 +89,9 @@ func main() {
 				return err
 			}
 			defer store.Close()
+
+			workspaces := parseWorkspaceList(serveWorkspace, serveWorkspaces)
+			primaryWorkspace := workspaces[0]
 
 			mcpSrv := mcpserver.New(store)
 			mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
@@ -111,9 +117,12 @@ func main() {
 				Mode:          "local",
 				DemoWorkspace: "demo",
 			}).Mount(mux)
-			a2a.NewGateway(store, "http://"+addr, serveWorkspace).Mount(mux)
+			a2a.NewGateway(store, "http://"+addr, primaryWorkspace).Mount(mux)
 			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 				ws := r.URL.Query().Get("workspace")
+				if ws == "" {
+					ws = primaryWorkspace
+				}
 				stats, err := store.WorkspaceStats(r.Context(), ws)
 				w.Header().Set("Content-Type", "application/json")
 				if err != nil {
@@ -121,7 +130,16 @@ func main() {
 					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 					return
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "server": mcpserver.ServerName, "version": mcpserver.ServerVersion, "supervising": supervise, "cloud_sync": cloudURL != "", "stats": stats})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":          true,
+					"server":      mcpserver.ServerName,
+					"version":     mcpserver.ServerVersion,
+					"workspace":   primaryWorkspace,
+					"workspaces":  workspaces,
+					"supervising": supervise,
+					"cloud_sync":  cloudURL != "",
+					"stats":       stats,
+				})
 			})
 			mux.Handle("/", webui.Handler())
 
@@ -135,15 +153,19 @@ func main() {
 			defer stop()
 
 			if supervise {
-				sup := supervisor.New(store, reg, supervisor.Config{
-					WorkspaceID: serveWorkspace,
-					RepoRoot:    repoRoot,
-					MCPURL:      "http://" + addr + "/mcp",
-					RunTimeout:  runTimeout,
-				})
-				go func() {
-					_ = sup.Run(ctx)
-				}()
+				for _, ws := range workspaces {
+					wsID := ws
+					sup := supervisor.New(store, reg, supervisor.Config{
+						WorkspaceID:       wsID,
+						RepoRoot:          repoRoot,
+						MCPURL:            "http://" + addr + "/mcp",
+						RunTimeout:        runTimeout,
+						WorktreeRetention: worktreeRetention,
+					})
+					go func() {
+						_ = sup.Run(ctx)
+					}()
+				}
 			}
 
 			if cloudURL != "" {
@@ -155,23 +177,37 @@ func main() {
 				if err != nil {
 					return err
 				}
-				syncClient := syncpkg.NewClient(store, syncpkg.ClientConfig{
-					CloudWSURL:  cloudURL,
-					PeerID:      "cloud",
-					WorkspaceID: serveWorkspace,
-					DeviceID:    nodeID,
-					PrivateKey:  priv,
-					E2EKey:      e2eKey,
-				})
-				go func() {
-					slog.Info("outbound cloud sync started", "cloud_url", cloudURL, "device_id", nodeID, "e2e", len(e2eKey) == 32)
-					_ = syncClient.Run(ctx)
-				}()
+				for _, ws := range workspaces {
+					wsID := ws
+					syncClient := syncpkg.NewClient(store, syncpkg.ClientConfig{
+						CloudWSURL:  cloudURL,
+						PeerID:      "cloud",
+						WorkspaceID: wsID,
+						DeviceID:    nodeID,
+						PrivateKey:  priv,
+						E2EKey:      e2eKey,
+					})
+					go func() {
+						slog.Info("outbound cloud sync started",
+							"cloud_url", cloudURL,
+							"workspace", wsID,
+							"device_id", nodeID,
+							"e2e", len(e2eKey) == 32,
+						)
+						_ = syncClient.Run(ctx)
+					}()
+				}
 			}
 
 			errCh := make(chan error, 1)
 			go func() {
-				slog.Info("relayd serve listening", "addr", addr, "db", dbPath, "supervise", supervise, "cloud_sync", cloudURL != "")
+				slog.Info("relayd serve listening",
+					"addr", addr,
+					"db", dbPath,
+					"workspaces", workspaces,
+					"supervise", supervise,
+					"cloud_sync", cloudURL != "",
+				)
 				if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 					errCh <- err
 				}
@@ -194,10 +230,12 @@ func main() {
 	serveCmd.Flags().StringVar(&uiPassword, "ui-password", "", "Optional operator password for Mission Control UI (or RELAYD_UI_PASSWORD env)")
 	serveCmd.Flags().StringVar(&repoRoot, "repo", "", "Git repository root for isolated worktree sandboxes")
 	serveCmd.Flags().StringVar(&serveWorkspace, "workspace", "default", "Workspace ID for supervisor/sync")
+	serveCmd.Flags().StringVar(&serveWorkspaces, "workspaces", "", "Comma-separated list of workspace IDs for multi-workspace supervisor/sync (overrides --workspace when set)")
 	serveCmd.Flags().StringVar(&cloudURL, "cloud-url", "", "Outbound relay-cloud WebSocket URL (e.g. wss://hub.example.com/sync/ws)")
 	serveCmd.Flags().StringVar(&deviceKeyPath, "device-key", defaultKeyPath, "Path to Ed25519 device keypair JSON")
 	serveCmd.Flags().StringVar(&syncE2EKeyB64, "sync-e2e-key", "", "Optional base64 32-byte AES-256-GCM key for E2E encrypted payloads")
 	serveCmd.Flags().DurationVar(&runTimeout, "run-timeout", 30*time.Minute, "Max duration for an acked autonomous agent run before wakeup.failed (reason=timeout)")
+	serveCmd.Flags().DurationVar(&worktreeRetention, "worktree-retention", supervisor.DefaultWorktreeRetention, "Retention duration before inactive git worktrees are auto-pruned (0 disables auto-pruning)")
 	root.AddCommand(serveCmd)
 
 	syncCmd := &cobra.Command{
@@ -366,4 +404,27 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func parseWorkspaceList(single, multi string) []string {
+	if strings.TrimSpace(multi) != "" {
+		seen := make(map[string]bool)
+		out := make([]string, 0)
+		for _, part := range strings.Split(multi, ",") {
+			ws := strings.TrimSpace(part)
+			if ws == "" || seen[ws] {
+				continue
+			}
+			seen[ws] = true
+			out = append(out, ws)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	single = strings.TrimSpace(single)
+	if single != "" {
+		return []string{single}
+	}
+	return []string{"default"}
 }

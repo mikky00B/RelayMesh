@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 )
 
 var unsafeNameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -40,6 +42,16 @@ func NewManager(repoRoot string) *Manager {
 	}
 }
 
+// DirName returns the deterministic worktree directory basename for (taskID, agentID).
+func DirName(taskID, agentID string) string {
+	return sanitize(taskID) + "-" + sanitize(agentID)
+}
+
+// TaskDirPrefix returns the sanitized task prefix ("<safeTaskID>-") shared by all worktrees for taskID.
+func TaskDirPrefix(taskID string) string {
+	return sanitize(taskID) + "-"
+}
+
 // Provision creates an isolated checkout for (taskID, agentID) branching from HEAD.
 func (m *Manager) Provision(ctx context.Context, taskID, agentID string) (Sandbox, error) {
 	baseCommit, err := runGit(ctx, m.RepoRoot, "rev-parse", "HEAD")
@@ -48,9 +60,7 @@ func (m *Manager) Provision(ctx context.Context, taskID, agentID string) (Sandbo
 	}
 	baseCommit = strings.TrimSpace(baseCommit)
 
-	safeTask := sanitize(taskID)
-	safeAgent := sanitize(agentID)
-	dirName := safeTask + "-" + safeAgent
+	dirName := DirName(taskID, agentID)
 	branch := "relaymesh/" + dirName
 	wtPath := filepath.Join(m.WorktreeBase, dirName)
 
@@ -98,6 +108,72 @@ func (m *Manager) Cleanup(ctx context.Context, sandboxPath string) error {
 	}
 	_, _ = runGit(ctx, m.RepoRoot, "worktree", "prune")
 	return nil
+}
+
+// List returns sorted worktree directory basenames currently present under m.WorktreeBase.
+func (m *Manager) List(_ context.Context) ([]string, error) {
+	entries, err := os.ReadDir(m.WorktreeBase)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// PruneInactive scans m.WorktreeBase, skips any directory whose basename appears in activeDirNames,
+// removes any inactive worktree whose modification time is older than maxAge (or immediately if maxAge <= 0),
+// and runs `git worktree prune`.
+func (m *Manager) PruneInactive(ctx context.Context, activeDirNames map[string]bool, maxAge time.Duration) (removed int, err error) {
+	entries, readErr := os.ReadDir(m.WorktreeBase)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			return 0, nil
+		}
+		return 0, readErr
+	}
+
+	now := time.Now()
+	var firstErr error
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if activeDirNames[name] {
+			continue
+		}
+		if maxAge > 0 {
+			info, infoErr := e.Info()
+			if infoErr != nil {
+				if firstErr == nil {
+					firstErr = infoErr
+				}
+				continue
+			}
+			if now.Sub(info.ModTime()) < maxAge {
+				continue
+			}
+		}
+		fullPath := filepath.Join(m.WorktreeBase, name)
+		if cleanErr := m.Cleanup(ctx, fullPath); cleanErr != nil {
+			if firstErr == nil {
+				firstErr = cleanErr
+			}
+			continue
+		}
+		removed++
+	}
+	_, _ = runGit(ctx, m.RepoRoot, "worktree", "prune")
+	return removed, firstErr
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {

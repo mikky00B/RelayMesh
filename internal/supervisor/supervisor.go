@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,19 +18,61 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/worktree"
 )
 
-const defaultRunTimeout = 30 * time.Minute
+const (
+	defaultRunTimeout            = 30 * time.Minute
+	defaultWorktreePruneInterval = 5 * time.Minute
+	// DefaultWorktreeRetention is the default retention window before inactive git worktrees are auto-pruned.
+	DefaultWorktreeRetention = 1 * time.Hour
+)
+
+var (
+	globalWorktreesMu sync.Mutex
+	globalWorktrees   = make(map[string]int)
+)
+
+func trackGlobalWorktree(wtPath string, delta int) {
+	if wtPath == "" {
+		return
+	}
+	base := filepath.Base(wtPath)
+	if base == "" || base == "." {
+		return
+	}
+	globalWorktreesMu.Lock()
+	next := globalWorktrees[base] + delta
+	if next <= 0 {
+		delete(globalWorktrees, base)
+	} else {
+		globalWorktrees[base] = next
+	}
+	globalWorktreesMu.Unlock()
+}
+
+func snapshotGlobalWorktrees() map[string]bool {
+	globalWorktreesMu.Lock()
+	defer globalWorktreesMu.Unlock()
+	out := make(map[string]bool, len(globalWorktrees))
+	for k, v := range globalWorktrees {
+		if v > 0 {
+			out[k] = true
+		}
+	}
+	return out
+}
 
 // Config configures the goroutine Wake-Up Supervisor and TTL Lease Reaper.
 type Config struct {
-	WorkspaceID       string
-	RepoRoot          string
-	MCPURL            string
-	PollInterval      time.Duration
-	LeaseReapInterval time.Duration
-	MaxWakeRetries    int
-	RetryBaseDelay    time.Duration
-	RunTimeout        time.Duration
-	VerifierChecks    []verifier.Check
+	WorkspaceID           string
+	RepoRoot              string
+	MCPURL                string
+	PollInterval          time.Duration
+	LeaseReapInterval     time.Duration
+	MaxWakeRetries        int
+	RetryBaseDelay        time.Duration
+	RunTimeout            time.Duration
+	WorktreeRetention     time.Duration // 0 disables auto-pruning; relayd serve defaults to DefaultWorktreeRetention (1h)
+	WorktreePruneInterval time.Duration
+	VerifierChecks        []verifier.Check
 }
 
 // InFlightRun tracks an active wake-up run until it reaches a terminal event.
@@ -52,8 +97,9 @@ type Supervisor struct {
 	wt    *worktree.Manager
 	cfg   Config
 
-	mu     sync.Mutex
-	active map[string]*InFlightRun
+	mu                sync.Mutex
+	active            map[string]*InFlightRun
+	lastWorktreePrune time.Time
 }
 
 // New constructs a Supervisor. If cfg.RepoRoot is non-empty, a worktree.Manager is initialized.
@@ -75,6 +121,9 @@ func New(store *sqlite.Store, reg *adapter.Registry, cfg Config) *Supervisor {
 	}
 	if cfg.RunTimeout <= 0 {
 		cfg.RunTimeout = defaultRunTimeout
+	}
+	if cfg.WorktreePruneInterval <= 0 {
+		cfg.WorktreePruneInterval = defaultWorktreePruneInterval
 	}
 	var wtMgr *worktree.Manager
 	if cfg.RepoRoot != "" {
@@ -101,11 +150,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		"repo", s.cfg.RepoRoot,
 		"mcp_url", s.cfg.MCPURL,
 		"run_timeout", s.cfg.RunTimeout,
+		"worktree_retention", s.cfg.WorktreeRetention,
 	)
 	for {
 		select {
 		case <-ctx.Done():
-			slog.Info("supervisor stopping")
+			slog.Info("supervisor stopping", "workspace", s.cfg.WorkspaceID)
 			return nil
 		case <-reapTicker.C:
 			if n, err := s.store.ReapExpiredLeases(ctx, s.cfg.WorkspaceID); err != nil {
@@ -113,6 +163,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			} else if n > 0 {
 				slog.Info("reaped expired leases", "count", n)
 			}
+			s.maybePruneWorktrees(ctx)
 		case <-pollTicker.C:
 			if _, err := s.StepOnce(ctx); err != nil {
 				slog.Error("supervisor step failed", "err", err)
@@ -127,8 +178,11 @@ func (s *Supervisor) MarkDone(taskID string) {
 	run := s.active[taskID]
 	delete(s.active, taskID)
 	s.mu.Unlock()
-	if run != nil && run.Cancel != nil {
-		run.Cancel()
+	if run != nil {
+		trackGlobalWorktree(run.Worktree, -1)
+		if run.Cancel != nil {
+			run.Cancel()
+		}
 	}
 }
 
@@ -155,11 +209,91 @@ func (s *Supervisor) InFlightRuns() []InFlightRun {
 }
 
 func (s *Supervisor) clearIfSame(taskID string, run *InFlightRun) {
+	removed := false
 	s.mu.Lock()
 	if s.active[taskID] == run {
 		delete(s.active, taskID)
+		removed = true
 	}
 	s.mu.Unlock()
+	if removed && run != nil {
+		trackGlobalWorktree(run.Worktree, -1)
+	}
+}
+
+func (s *Supervisor) maybePruneWorktrees(ctx context.Context) {
+	if s.wt == nil || s.cfg.WorktreeRetention <= 0 {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if !s.lastWorktreePrune.IsZero() && now.Sub(s.lastWorktreePrune) < s.cfg.WorktreePruneInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.lastWorktreePrune = now
+	s.mu.Unlock()
+
+	_, _ = s.PruneWorktrees(ctx)
+}
+
+// PruneWorktrees removes inactive git worktrees older than s.cfg.WorktreeRetention while preserving
+// any worktree belonging to an in-flight run or non-terminal task across all workspaces in the store.
+func (s *Supervisor) PruneWorktrees(ctx context.Context) (int, error) {
+	if s.wt == nil || s.cfg.WorktreeRetention <= 0 {
+		return 0, nil
+	}
+	activeDirs := snapshotGlobalWorktrees()
+	for _, r := range s.InFlightRuns() {
+		if r.Worktree != "" {
+			activeDirs[filepath.Base(r.Worktree)] = true
+		}
+		if r.TaskID != "" && r.AgentID != "" {
+			activeDirs[worktree.DirName(r.TaskID, r.AgentID)] = true
+		}
+	}
+
+	existingDirs, _ := s.wt.List(ctx)
+	workspaces, err := s.store.ListWorkspaces(ctx)
+	if err != nil || len(workspaces) == 0 {
+		workspaces = []string{s.cfg.WorkspaceID}
+	}
+	for _, ws := range workspaces {
+		tasks, tErr := s.store.ListTasks(ctx, ws)
+		if tErr != nil {
+			continue
+		}
+		for _, t := range tasks {
+			if t.State == core.TaskStateCompleted || t.State == core.TaskStateFailed || t.State == core.TaskStateCancelled {
+				continue
+			}
+			if t.AssignedAgent != "" {
+				activeDirs[worktree.DirName(t.TaskID, t.AssignedAgent)] = true
+			}
+			if t.Contract.PreferredAgent != "" {
+				activeDirs[worktree.DirName(t.TaskID, t.Contract.PreferredAgent)] = true
+			}
+			prefix := worktree.TaskDirPrefix(t.TaskID)
+			for _, d := range existingDirs {
+				if strings.HasPrefix(d, prefix) {
+					activeDirs[d] = true
+				}
+			}
+		}
+	}
+
+	removed, err := s.wt.PruneInactive(ctx, activeDirs, s.cfg.WorktreeRetention)
+	if err != nil {
+		slog.Warn("worktree prune encountered error", "workspace", s.cfg.WorkspaceID, "err", err)
+	}
+	if removed > 0 {
+		slog.Info("pruned inactive git worktrees",
+			"workspace", s.cfg.WorkspaceID,
+			"removed", removed,
+			"retention", s.cfg.WorktreeRetention,
+		)
+	}
+	return removed, err
 }
 
 // StepOnce performs one deterministic pass: reaps expired leases and dispatches
@@ -168,6 +302,7 @@ func (s *Supervisor) StepOnce(ctx context.Context) (int, error) {
 	if _, err := s.store.ReapExpiredLeases(ctx, s.cfg.WorkspaceID); err != nil {
 		return 0, err
 	}
+	s.maybePruneWorktrees(ctx)
 	runnable, err := s.store.ListRunnableTasks(ctx, s.cfg.WorkspaceID)
 	if err != nil {
 		return 0, err
@@ -340,9 +475,15 @@ func (s *Supervisor) dispatchTask(ctx context.Context, task core.TaskSummary) er
 			s.mu.Lock()
 			s.active[task.TaskID] = run
 			s.mu.Unlock()
+			trackGlobalWorktree(wtPath, 1)
 			go s.monitorRun(monitorCtx, adp, run)
 			return nil
 		}
+	}
+
+	if wtPath != "" && s.wt != nil {
+		// Wake failed/fell back before any run started; clean up unused worktree immediately so it never leaks.
+		_ = s.wt.Cleanup(ctx, wtPath)
 	}
 
 	reason := lastAck.FallbackReason
@@ -466,6 +607,12 @@ func (s *Supervisor) pollBlackboardRun(ctx context.Context, adp adapter.AgentAda
 func (s *Supervisor) finalizeRun(run *InFlightRun, outcome adapter.RunOutcome) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	defer func() {
+		if run.Worktree != "" {
+			now := time.Now()
+			_ = os.Chtimes(run.Worktree, now, now)
+		}
+	}()
 
 	if outcome.Status == "completed" {
 		summary := outcome.OutputSummary

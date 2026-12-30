@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func initTempRepo(t *testing.T) string {
@@ -87,5 +88,71 @@ func TestParallelWorktreesIsolateDiffsAndCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(sbZCode.Path); !os.IsNotExist(err) {
 		t.Fatalf("expected zcode worktree removed")
+	}
+}
+
+func TestPruneInactivePreservesActiveAndRecentWorktrees(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempRepo(t)
+	mgr := NewManager(repo)
+
+	sbActive, err := mgr.Provision(ctx, "t_active", "codex")
+	if err != nil {
+		t.Fatalf("provision active: %v", err)
+	}
+	sbRecent, err := mgr.Provision(ctx, "t_recent", "zcode")
+	if err != nil {
+		t.Fatalf("provision recent: %v", err)
+	}
+	sbOld, err := mgr.Provision(ctx, "t_old", "muse")
+	if err != nil {
+		t.Fatalf("provision old: %v", err)
+	}
+
+	// Age both sbActive and sbOld back 2 hours; sbActive must still be preserved via activeDirNames.
+	twoHoursAgo := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(sbActive.Path, twoHoursAgo, twoHoursAgo); err != nil {
+		t.Fatalf("chtimes active: %v", err)
+	}
+	if err := os.Chtimes(sbOld.Path, twoHoursAgo, twoHoursAgo); err != nil {
+		t.Fatalf("chtimes old: %v", err)
+	}
+
+	listed, err := mgr.List(ctx)
+	if err != nil || len(listed) != 3 {
+		t.Fatalf("expected 3 worktrees listed, got %v (err=%v)", listed, err)
+	}
+
+	activeSet := map[string]bool{
+		DirName("t_active", "codex"): true,
+	}
+	removed, err := mgr.PruneInactive(ctx, activeSet, 1*time.Hour)
+	if err != nil {
+		t.Fatalf("PruneInactive failed: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected 1 old inactive worktree pruned, got %d", removed)
+	}
+
+	if _, err := os.Stat(sbOld.Path); !os.IsNotExist(err) {
+		t.Fatalf("expected old inactive worktree removed")
+	}
+	if _, err := os.Stat(sbActive.Path); err != nil {
+		t.Fatalf("expected active worktree preserved despite age: %v", err)
+	}
+	if _, err := os.Stat(sbRecent.Path); err != nil {
+		t.Fatalf("expected recent inactive worktree within maxAge preserved: %v", err)
+	}
+
+	// Immediate cleanup (maxAge == 0) removes sbRecent while still preserving sbActive.
+	removed2, err := mgr.PruneInactive(ctx, activeSet, 0)
+	if err != nil || removed2 != 1 {
+		t.Fatalf("expected maxAge=0 to prune 1 remaining inactive worktree, got removed=%d err=%v", removed2, err)
+	}
+	if _, err := os.Stat(sbRecent.Path); !os.IsNotExist(err) {
+		t.Fatalf("expected recent inactive worktree removed when maxAge=0")
+	}
+	if _, err := os.Stat(sbActive.Path); err != nil {
+		t.Fatalf("expected active worktree still preserved when maxAge=0: %v", err)
 	}
 }
