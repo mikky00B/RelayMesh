@@ -449,3 +449,250 @@ func TestEmailOTPMagicLinkAndMultiUserIsolation(t *testing.T) {
 	}
 	r.Body.Close()
 }
+
+func TestTaskMessagesCompleteRetryAndWorkspaceAuth(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "tasks_inspector.db"), "inspector-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	mailer := newMockMailer()
+	mux := http.NewServeMux()
+	NewWithConfig(store, adapters.DefaultRegistry(), Config{
+		AuthSecret:    []byte("inspector-signing-secret-32-bytes"),
+		Mode:          "cloud",
+		DemoWorkspace: "demo",
+		PublicURL:     "https://relay.example.test",
+		Mailer:        mailer,
+	}).Mount(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Seed demo task + message for public read-only verification.
+	_, demoTaskID, err := store.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID: "demo",
+		Title:       "Demo Task",
+		Contract:    core.HandoffContract{Goal: "Read-only demo check"},
+		Actor:       core.Actor{Kind: core.ActorAgent, ID: "codex", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PostThread(ctx, sqlite.ThreadPostParams{
+		WorkspaceID: "demo",
+		TaskID:      demoTaskID,
+		AuthorID:    "agent:codex",
+		Body:        "Demo status update",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	loginEmail := func(email string) (*http.Cookie, string) {
+		t.Helper()
+		reqRes, err := http.Post(srv.URL+"/api/v1/auth/request-code", "application/json", bytes.NewBufferString(`{"email":"`+email+`"}`))
+		if err != nil || reqRes.StatusCode != http.StatusOK {
+			t.Fatalf("request-code(%s) failed: status=%v err=%v", email, reqRes.StatusCode, err)
+		}
+		reqRes.Body.Close()
+		code := mailer.codes[email]
+		verBody, _ := json.Marshal(map[string]string{"email": email, "code": code})
+		verRes, err := http.Post(srv.URL+"/api/v1/auth/verify-code", "application/json", bytes.NewReader(verBody))
+		if err != nil || verRes.StatusCode != http.StatusOK {
+			t.Fatalf("verify-code(%s) failed: status=%v err=%v", email, verRes.StatusCode, err)
+		}
+		var payload struct {
+			DefaultWorkspace string `json:"default_workspace"`
+		}
+		_ = json.NewDecoder(verRes.Body).Decode(&payload)
+		ck := verRes.Cookies()[0]
+		verRes.Body.Close()
+		return ck, payload.DefaultWorkspace
+	}
+
+	doReq := func(method, path, body string, cookie *http.Cookie) *http.Response {
+		t.Helper()
+		var req *http.Request
+		if body != "" {
+			req, _ = http.NewRequest(method, srv.URL+path, bytes.NewBufferString(body))
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			req, _ = http.NewRequest(method, srv.URL+path, nil)
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	aliceCookie, aliceWS := loginEmail("alice@example.com")
+	bobCookie, _ := loginEmail("bob@example.com")
+
+	// Unauthenticated public read on demo messages succeeds (200), private fails (401).
+	r := doReq(http.MethodGet, "/api/v1/tasks/"+demoTaskID+"/messages?workspace=demo", "", nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for unauth demo messages read, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(http.MethodGet, "/api/v1/tasks/"+demoTaskID+"/messages?workspace="+aliceWS, "", nil)
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth private messages read, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Unauthenticated complete/retry rejected with 401.
+	r = doReq(http.MethodPost, "/api/v1/tasks/"+demoTaskID+"/complete", `{"workspace_id":"demo","summary":"nope"}`, nil)
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth complete, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(http.MethodPost, "/api/v1/tasks/"+demoTaskID+"/retry", `{"workspace_id":"demo","reason":"nope"}`, nil)
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth retry, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Authenticated member complete/retry against read-only demo workspace rejected with 403.
+	r = doReq(http.MethodPost, "/api/v1/tasks/"+demoTaskID+"/complete", `{"workspace_id":"demo","summary":"nope"}`, aliceCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for member demo complete, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(http.MethodPost, "/api/v1/tasks/"+demoTaskID+"/retry", `{"workspace_id":"demo","reason":"nope"}`, aliceCookie)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for member demo retry, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Create upstream task t1 and dependent task t2 in Alice's workspace.
+	_, t1, err := store.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID: aliceWS,
+		Title:       "Upstream Task",
+		Contract:    core.HandoffContract{Goal: "Produce artifact"},
+		Actor:       core.Actor{Kind: core.ActorHuman, ID: "alice@example.com", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, t2, err := store.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID: aliceWS,
+		Title:       "Downstream Task",
+		Contract:    core.HandoffContract{Goal: "Verify artifact", DependsOn: []string{t1}},
+		Actor:       core.Actor{Kind: core.ActorHuman, ID: "alice@example.com", TrustTier: core.TrustT1Sandboxed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Post 2 messages on t1 and 1 message on t2; verify ordering & filtering.
+	_, _ = store.PostThread(ctx, sqlite.ThreadPostParams{WorkspaceID: aliceWS, TaskID: t1, AuthorID: "agent:codex", Body: "First reply"})
+	_, _ = store.PostThread(ctx, sqlite.ThreadPostParams{WorkspaceID: aliceWS, TaskID: t2, AuthorID: "agent:zcode", Body: "Other task reply"})
+	_, _ = store.PostThread(ctx, sqlite.ThreadPostParams{WorkspaceID: aliceWS, TaskID: t1, AuthorID: "agent:zcode", Body: "Second reply"})
+
+	// Cross-user Bob is rejected (403) on messages, complete, and retry.
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/api/v1/tasks/" + t1 + "/messages?workspace=" + aliceWS, ""},
+		{http.MethodPost, "/api/v1/tasks/" + t1 + "/complete", `{"workspace_id":"` + aliceWS + `","summary":"hijack"}`},
+		{http.MethodPost, "/api/v1/tasks/" + t1 + "/retry", `{"workspace_id":"` + aliceWS + `","reason":"hijack"}`},
+	} {
+		resp := doReq(tc.method, tc.path, tc.body, bobCookie)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-user %s %s, got %d", tc.method, tc.path, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// Alice reads t1 messages in ascending seq order.
+	r = doReq(http.MethodGet, "/api/v1/tasks/"+t1+"/messages?workspace="+aliceWS, "", aliceCookie)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 reading t1 messages, got %d", r.StatusCode)
+	}
+	var msgResp struct {
+		Messages []sqlite.TaskMessage `json:"messages"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&msgResp)
+	r.Body.Close()
+	if len(msgResp.Messages) != 2 ||
+		msgResp.Messages[0].Body != "First reply" ||
+		msgResp.Messages[1].Body != "Second reply" ||
+		msgResp.Messages[0].Seq >= msgResp.Messages[1].Seq {
+		t.Fatalf("unexpected task messages payload: %+v", msgResp.Messages)
+	}
+
+	// Simulate failed wake + terminal failure on t1, then retry via API.
+	_ = store.RecordWakeupFailed(ctx, aliceWS, core.WakeupFailedPayload{
+		WakeupID:      "wk_test1",
+		AgentID:       "codex",
+		TaskID:        t1,
+		RunRef:        "run_123",
+		Reason:        "timeout",
+		DurationMs:    4500,
+		OutputSummary: "timed out waiting for CLI",
+	})
+	_ = store.FailTask(ctx, aliceWS, t1, "codex", "timeout", "timed out waiting for CLI", false, "")
+
+	r = doReq(http.MethodPost, "/api/v1/tasks/"+t1+"/retry", `{"workspace_id":"`+aliceWS+`","reason":"Retry after CLI fix"}`, aliceCookie)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 retrying failed task, got %d", r.StatusCode)
+	}
+	var retryResp struct {
+		OK      bool   `json:"ok"`
+		EventID string `json:"event_id"`
+		Seq     int64  `json:"seq"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&retryResp)
+	r.Body.Close()
+	if !retryResp.OK || retryResp.EventID == "" || retryResp.Seq <= 0 {
+		t.Fatalf("unexpected retry response: %+v", retryResp)
+	}
+	requeued, err := store.GetTask(ctx, aliceWS, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requeued.State != core.TaskStateQueued || requeued.WakeStatus != "" || requeued.WakeSummary != "" || requeued.WakeRunRef != "" || requeued.WakeDurationMs != 0 {
+		t.Fatalf("expected task requeued with cleared wake fields, got %+v", requeued)
+	}
+
+	// Complete t1 via API and verify dependent t2 is reported in unblocked_task_ids.
+	r = doReq(http.MethodPost, "/api/v1/tasks/"+t1+"/complete", `{"workspace_id":"`+aliceWS+`","summary":"Manually verified"}`, aliceCookie)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 completing t1, got %d", r.StatusCode)
+	}
+	var compResp struct {
+		OK               bool     `json:"ok"`
+		EventID          string   `json:"event_id"`
+		Seq              int64    `json:"seq"`
+		UnblockedTaskIDs []string `json:"unblocked_task_ids"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&compResp)
+	r.Body.Close()
+	if !compResp.OK || compResp.EventID == "" || compResp.Seq <= retryResp.Seq {
+		t.Fatalf("unexpected complete response: %+v", compResp)
+	}
+	if len(compResp.UnblockedTaskIDs) != 1 || compResp.UnblockedTaskIDs[0] != t2 {
+		t.Fatalf("expected [%s] unblocked, got %+v", t2, compResp.UnblockedTaskIDs)
+	}
+
+	// Completing or retrying an already completed task returns 400.
+	r = doReq(http.MethodPost, "/api/v1/tasks/"+t1+"/complete", `{"workspace_id":"`+aliceWS+`"}`, aliceCookie)
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 completing already-completed task, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(http.MethodPost, "/api/v1/tasks/"+t1+"/retry", `{"workspace_id":"`+aliceWS+`"}`, aliceCookie)
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 retrying completed task, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+}

@@ -85,6 +85,9 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/artifacts/{artifact_id}/versions", h.handleArtifactVersions)
 	mux.HandleFunc("GET /api/v1/taint", h.handleTaint)
 	mux.HandleFunc("POST /api/v1/tasks", h.handleCreateTask)
+	mux.HandleFunc("GET /api/v1/tasks/{task_id}/messages", h.handleTaskMessages)
+	mux.HandleFunc("POST /api/v1/tasks/{task_id}/complete", h.handleCompleteTask)
+	mux.HandleFunc("POST /api/v1/tasks/{task_id}/retry", h.handleRetryTask)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/fork", h.handleForkTask)
 	mux.HandleFunc("POST /api/v1/gates/{gate_id}/resolve", h.handleResolveGate)
 	mux.HandleFunc("GET /api/v1/stream", h.handleStream)
@@ -787,6 +790,142 @@ func (h *Handler) handleForkTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"forked_task_ids": ids, "mode": req.Mode})
+}
+
+func (h *Handler) handleTaskMessages(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("task_id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "task_id is required")
+		return
+	}
+	msgs, err := h.store.ListTaskMessages(r.Context(), ws, taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id": ws,
+		"task_id":      taskID,
+		"messages":     msgs,
+	})
+}
+
+func (h *Handler) handleCompleteTask(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		Summary     string `json:"summary"`
+		ActorID     string `json:"actor_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("task_id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "task_id is required")
+		return
+	}
+	existing, err := h.store.GetTask(r.Context(), req.WorkspaceID, taskID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("task %q not found", taskID))
+		return
+	}
+	if existing.State == core.TaskStateCompleted || existing.State == core.TaskStateCancelled {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("task %q is already %s", taskID, existing.State))
+		return
+	}
+	actorID := strings.TrimSpace(req.ActorID)
+	if actorID == "" {
+		if p.Email != "" {
+			actorID = p.Email
+		} else {
+			actorID = "human:ui"
+		}
+	}
+	summary := strings.TrimSpace(req.Summary)
+	if summary == "" {
+		summary = "Completed from Mission Control"
+	}
+	env, unblocked, err := h.store.CompleteTaskWithResult(r.Context(), req.WorkspaceID, taskID, actorID, summary, nil, "")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"event_id":           env.EventID,
+		"seq":                env.Seq,
+		"unblocked_task_ids": unblocked,
+	})
+}
+
+func (h *Handler) handleRetryTask(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		Reason      string `json:"reason"`
+		ActorID     string `json:"actor_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("task_id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "task_id is required")
+		return
+	}
+	if _, err := h.store.GetTask(r.Context(), req.WorkspaceID, taskID); err != nil {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("task %q not found", taskID))
+		return
+	}
+	actorID := strings.TrimSpace(req.ActorID)
+	if actorID == "" {
+		if p.Email != "" {
+			actorID = p.Email
+		} else {
+			actorID = "human:ui"
+		}
+	}
+	env, err := h.store.RequeueTask(r.Context(), req.WorkspaceID, taskID, actorID, req.Reason)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"event_id": env.EventID,
+		"seq":      env.Seq,
+	})
 }
 
 func (h *Handler) handleResolveGate(w http.ResponseWriter, r *http.Request) {

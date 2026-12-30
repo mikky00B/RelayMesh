@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -10,16 +10,29 @@ import {
   type Node,
   type NodeProps,
 } from '@xyflow/react';
-import { AlertTriangle, GitFork, Plus, ShieldAlert, X } from 'lucide-react';
-import type { GateSummary, TaskSummary } from '../types';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  GitFork,
+  MessageSquare,
+  Plus,
+  RotateCcw,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import { completeTask, fetchTaskMessages, retryTask } from '../api';
+import type { GateSummary, TaskMessage, TaskSummary } from '../types';
 
 interface Props {
+  workspace: string;
   tasks: TaskSummary[];
   openGates: GateSummary[];
   onForkDebate: (taskId: string) => Promise<void> | void;
   onNewTask: () => void;
   onOpenGates: () => void;
   onSeedDemo?: () => void;
+  onRefresh?: () => Promise<void> | void;
+  onNotify?: (msg: string) => void;
   readOnly?: boolean;
 }
 
@@ -239,14 +252,72 @@ function layoutDAG(tasks: TaskSummary[]): Map<string, { x: number; y: number }> 
   return positions;
 }
 
-export function TaskDAG({ tasks, openGates, onForkDebate, onNewTask, onOpenGates, onSeedDemo, readOnly }: Props) {
+export function TaskDAG({
+  workspace,
+  tasks,
+  openGates,
+  onForkDebate,
+  onNewTask,
+  onOpenGates,
+  onSeedDemo,
+  onRefresh,
+  onNotify,
+  readOnly,
+}: Props) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [forkingId, setForkingId] = useState<string | null>(null);
+  const [completingId, setCompletingId] = useState<string | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string>('');
+
+  const [messages, setMessages] = useState<TaskMessage[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState<boolean>(false);
+  const [messagesError, setMessagesError] = useState<string>('');
 
   const selectedTask = useMemo(
     () => tasks.find((t) => t.task_id === selectedId) ?? null,
     [tasks, selectedId]
   );
+
+  const selectedTaskId = selectedTask?.task_id ?? '';
+  const selectedTaskState = selectedTask?.state ?? '';
+  const selectedTaskTurns = selectedTask?.turn_count ?? 0;
+  const selectedTaskWake = selectedTask?.wake_status ?? '';
+
+  const loadMessages = useCallback(async (ws: string, taskId: string, signal?: { cancelled: boolean }) => {
+    if (!ws || !taskId) return;
+    setMessagesLoading(true);
+    setMessagesError('');
+    try {
+      const items = await fetchTaskMessages(ws, taskId);
+      if (!signal?.cancelled) {
+        setMessages(items);
+      }
+    } catch (err) {
+      if (!signal?.cancelled) {
+        setMessagesError(err instanceof Error ? err.message : 'Failed to load task thread');
+      }
+    } finally {
+      if (!signal?.cancelled) {
+        setMessagesLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    setActionError('');
+    if (!selectedTaskId || !workspace) {
+      setMessages([]);
+      setMessagesError('');
+      setMessagesLoading(false);
+      return;
+    }
+    const signal = { cancelled: false };
+    void loadMessages(workspace, selectedTaskId, signal);
+    return () => {
+      signal.cancelled = true;
+    };
+  }, [workspace, selectedTaskId, selectedTaskState, selectedTaskTurns, selectedTaskWake, loadMessages]);
 
   const taskGates = useMemo(
     () => (selectedTask ? openGates.filter((g) => g.task_id === selectedTask.task_id) : []),
@@ -293,11 +364,53 @@ export function TaskDAG({ tasks, openGates, onForkDebate, onNewTask, onOpenGates
   }, [tasks, selectedId]);
 
   const handleFork = async (taskId: string) => {
+    setActionError('');
     setForkingId(taskId);
     try {
       await onForkDebate(taskId);
     } finally {
       setForkingId(null);
+    }
+  };
+
+  const handleComplete = async (taskId: string) => {
+    if (readOnly || !workspace) return;
+    setActionError('');
+    setCompletingId(taskId);
+    try {
+      const res = await completeTask(taskId, {
+        workspace_id: workspace,
+        summary: 'Completed from Mission Control',
+      });
+      const unblockedCount = res.unblocked_task_ids?.length ?? 0;
+      onNotify?.(
+        unblockedCount > 0
+          ? `Task completed (unblocked ${unblockedCount} dependent task${unblockedCount > 1 ? 's' : ''})`
+          : 'Task marked completed'
+      );
+      await Promise.all([onRefresh?.(), loadMessages(workspace, taskId)]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to complete task');
+    } finally {
+      setCompletingId(null);
+    }
+  };
+
+  const handleRetry = async (taskId: string) => {
+    if (readOnly || !workspace) return;
+    setActionError('');
+    setRetryingId(taskId);
+    try {
+      await retryTask(taskId, {
+        workspace_id: workspace,
+        reason: 'Manual retry from Mission Control',
+      });
+      onNotify?.('Task requeued for execution');
+      await Promise.all([onRefresh?.(), loadMessages(workspace, taskId)]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to retry task');
+    } finally {
+      setRetryingId(null);
     }
   };
 
@@ -493,17 +606,124 @@ export function TaskDAG({ tasks, openGates, onForkDebate, onNewTask, onOpenGates
                 )}
               </div>
             )}
+
+            {/* Live Task Thread Viewer */}
+            <div className="space-y-2 pt-1 border-t border-zinc-800/80">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                  <MessageSquare className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+                  <span>Thread Messages</span>
+                </span>
+                <span className="rounded-full bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                  {messages.length}
+                </span>
+              </div>
+
+              {messagesError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-2 text-[11px] text-red-200"
+                >
+                  {messagesError}
+                </div>
+              )}
+
+              {messagesLoading && messages.length === 0 ? (
+                <div className="rounded-lg border border-zinc-800/80 bg-[#09090b]/70 px-3 py-2.5 text-[11px] text-zinc-500">
+                  Loading thread…
+                </div>
+              ) : messages.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-zinc-800 bg-[#09090b]/50 px-3 py-2.5 text-[11px] text-zinc-500">
+                  No thread messages posted for this task yet.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-52 overflow-auto pr-0.5">
+                  {messages.map((msg) => (
+                    <div
+                      key={msg.message_id}
+                      className="rounded-lg border border-zinc-800 bg-[#09090b] p-2.5 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="font-mono font-medium text-emerald-300 truncate">
+                          {msg.author_id}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {msg.tainted && (
+                            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0.2 font-semibold text-amber-300">
+                              T0
+                            </span>
+                          )}
+                          <span className="font-mono text-zinc-500 tabular-nums">#{msg.seq}</span>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-zinc-200 leading-relaxed whitespace-pre-wrap break-words">
+                        {msg.body}
+                      </p>
+                      {(msg.artifact_refs?.length ?? 0) > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {msg.artifact_refs!.map((ref) => (
+                            <span
+                              key={`${ref.artifact_id}-${ref.version ?? 0}`}
+                              className="rounded border border-zinc-700 bg-[#18181b] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+                            >
+                              {ref.artifact_id}
+                              {ref.version ? `@v${ref.version}` : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="p-4 border-t border-zinc-800 space-y-2 bg-[#09090b]/40">
+            {actionError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-2 text-[11px] text-red-200"
+              >
+                {actionError}
+              </div>
+            )}
             {(taskGates.length > 0 || selectedTask.state === 'input_required') && (
               <button
                 type="button"
                 onClick={onOpenGates}
                 className="rm-btn w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 cursor-pointer"
               >
-                <ShieldAlert className="h-3.5 w-3.5" />
+                <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                 View Open Gate{taskGates.length > 1 ? `s (${taskGates.length})` : ''}
+              </button>
+            )}
+            {!readOnly &&
+              (selectedTask.state === 'failed' ||
+                selectedTask.wake_status === 'failed' ||
+                selectedTask.wake_status === 'timed_out') && (
+                <button
+                  type="button"
+                  disabled={retryingId === selectedTask.task_id || completingId === selectedTask.task_id}
+                  onClick={() => void handleRetry(selectedTask.task_id)}
+                  className="rm-btn w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <RotateCcw
+                    className={`h-3.5 w-3.5 ${retryingId === selectedTask.task_id ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {retryingId === selectedTask.task_id ? 'Retrying Task…' : 'Retry Task'}
+                </button>
+              )}
+            {!readOnly && selectedTask.state !== 'completed' && selectedTask.state !== 'cancelled' && (
+              <button
+                type="button"
+                disabled={completingId === selectedTask.task_id || retryingId === selectedTask.task_id}
+                onClick={() => void handleComplete(selectedTask.task_id)}
+                className="rm-btn w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                {completingId === selectedTask.task_id ? 'Completing Task…' : 'Complete Task'}
               </button>
             )}
             <button
@@ -513,7 +733,7 @@ export function TaskDAG({ tasks, openGates, onForkDebate, onNewTask, onOpenGates
               onClick={() => void handleFork(selectedTask.task_id)}
               className="rm-btn w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-[#18181b] px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-[#222226] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
-              <GitFork className="h-3.5 w-3.5 text-zinc-400" />
+              <GitFork className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
               {readOnly
                 ? 'Sign in to fork debate'
                 : forkingId === selectedTask.task_id

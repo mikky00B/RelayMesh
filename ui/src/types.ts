@@ -24,6 +24,20 @@ export interface TaskSummary {
   };
 }
 
+export interface TaskMessage {
+  message_id: string;
+  workspace_id: string;
+  thread_id: string;
+  task_id?: string;
+  author_id: string;
+  body: string;
+  mentions?: string[];
+  artifact_refs?: { artifact_id: string; version?: number }[];
+  tainted: boolean;
+  seq: number;
+  ts?: string;
+}
+
 export interface ArtifactSummary {
   artifact_id: string;
   kind: string;

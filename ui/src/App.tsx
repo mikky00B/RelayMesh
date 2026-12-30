@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
@@ -25,14 +25,15 @@ import {
   resolveGate,
   seedDemoWorkspace,
 } from './api';
-import { AgentsPanel } from './components/AgentsPanel';
-import { ArtifactDiff } from './components/ArtifactDiff';
-import { EventTimeline } from './components/EventTimeline';
-import { GateInbox } from './components/GateInbox';
-import { LandingPage } from './components/LandingPage';
 import { LoginView } from './components/LoginView';
-import { TaskDAG } from './components/TaskDAG';
 import type { AuthStatus, OverviewResponse, WorkspaceItem } from './types';
+
+const AgentsPanel = lazy(() => import('./components/AgentsPanel').then((m) => ({ default: m.AgentsPanel })));
+const ArtifactDiff = lazy(() => import('./components/ArtifactDiff').then((m) => ({ default: m.ArtifactDiff })));
+const EventTimeline = lazy(() => import('./components/EventTimeline').then((m) => ({ default: m.EventTimeline })));
+const GateInbox = lazy(() => import('./components/GateInbox').then((m) => ({ default: m.GateInbox })));
+const LandingPage = lazy(() => import('./components/LandingPage').then((m) => ({ default: m.LandingPage })));
+const TaskDAG = lazy(() => import('./components/TaskDAG').then((m) => ({ default: m.TaskDAG })));
 
 type TabKey = 'dag' | 'gates' | 'artifacts' | 'timeline' | 'agents';
 
@@ -52,6 +53,27 @@ function readMagicParam(): string {
   }
 }
 
+function isSafeOAuthNext(next: string | null | undefined): next is string {
+  return Boolean(next && next.startsWith('/oauth/authorize') && !next.startsWith('//'));
+}
+
+function readOAuthNextParam(): string {
+  try {
+    const next = new URLSearchParams(window.location.search).get('next') || '';
+    return isSafeOAuthNext(next) ? next : '';
+  } catch {
+    return '';
+  }
+}
+
+function PanelFallback() {
+  return (
+    <div className="flex items-center justify-center h-[420px] rounded-xl border border-zinc-800 bg-[#111114]/70 text-xs text-zinc-400">
+      Loading view…
+    </div>
+  );
+}
+
 function RelayMeshMark() {
   return (
     <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true" className="shrink-0">
@@ -68,6 +90,7 @@ function RelayMeshMark() {
 export default function App() {
   const [route, setRoute] = useState<'/' | '/demo' | '/app'>(() => normalizeRoute(window.location.pathname));
   const [initialMagicToken, setInitialMagicToken] = useState<string>(() => readMagicParam());
+  const [oauthNext, setOauthNext] = useState<string>(() => readOAuthNextParam());
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authLoaded, setAuthLoaded] = useState(false);
 
@@ -100,6 +123,7 @@ export default function App() {
     if (window.location.pathname !== next) {
       window.history.pushState({}, '', next);
     }
+    setOauthNext('');
     setRoute(next);
     setError('');
     if (next === '/demo') {
@@ -165,6 +189,14 @@ export default function App() {
 
   const demoWorkspace = authStatus?.demo_workspace || 'demo';
   const isUnauthLocked = Boolean(authStatus?.auth_enabled && !authStatus.authenticated);
+
+  useEffect(() => {
+    if (authLoaded && !isUnauthLocked && route === '/app' && isSafeOAuthNext(oauthNext)) {
+      const target = oauthNext;
+      setOauthNext('');
+      window.location.assign(target);
+    }
+  }, [authLoaded, isUnauthLocked, route, oauthNext]);
   const isMember = Boolean(authStatus?.auth_enabled && authStatus.authenticated && authStatus.role === 'member');
   const isReadOnlyDemo = route === '/demo' && (isUnauthLocked || isMember);
   const fallbackWS = isMember ? authStatus?.default_workspace || workspaceItems[0]?.workspace_id || '' : 'default';
@@ -388,7 +420,17 @@ export default function App() {
   };
 
   if (route === '/') {
-    return <LandingPage onNavigate={navigate} authStatus={authStatus} />;
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-[#09090b] text-zinc-400 flex items-center justify-center text-xs">
+            Loading RelayMesh…
+          </div>
+        }
+      >
+        <LandingPage onNavigate={navigate} authStatus={authStatus} />
+      </Suspense>
+    );
   }
 
   if (!authLoaded) {
@@ -407,6 +449,12 @@ export default function App() {
         onNavigate={navigate}
         onSuccess={(defaultWS) => {
           setInitialMagicToken('');
+          const nextTarget = readOAuthNextParam() || oauthNext;
+          if (isSafeOAuthNext(nextTarget)) {
+            setOauthNext('');
+            window.location.assign(nextTarget);
+            return;
+          }
           void refreshAuth(defaultWS);
           if (defaultWS) setWorkspace(defaultWS);
         }}
@@ -702,40 +750,45 @@ export default function App() {
 
         {/* Active View Panel */}
         <section role="tabpanel">
-          {tab === 'dag' && (
-            <TaskDAG
-              tasks={data?.tasks ?? []}
-              openGates={data?.open_gates ?? []}
-              onForkDebate={handleForkDebate}
-              onNewTask={openNewTaskModal}
-              onOpenGates={() => setTab('gates')}
-              onSeedDemo={isReadOnlyDemo ? undefined : () => void handleSeedDemo()}
-              readOnly={isReadOnlyDemo}
-            />
-          )}
-          {tab === 'gates' && (
-            <GateInbox
-              openGates={data?.open_gates ?? []}
-              resolvedGates={data?.resolved_gates ?? []}
-              onResolve={handleResolveGate}
-              readOnly={isReadOnlyDemo}
-            />
-          )}
-          {tab === 'artifacts' && (
-            <ArtifactDiff workspace={activeWorkspace} artifacts={data?.artifacts ?? []} />
-          )}
-          {tab === 'timeline' && (
-            <EventTimeline events={data?.events ?? []} onReplay={handleReplay} readOnly={isReadOnlyDemo} />
-          )}
-          {tab === 'agents' && (
-            <AgentsPanel
-              workspace={activeWorkspace}
-              readOnly={isReadOnlyDemo}
-              onChanged={() => void load()}
-              onNotify={notify}
-              onError={setError}
-            />
-          )}
+          <Suspense fallback={<PanelFallback />}>
+            {tab === 'dag' && (
+              <TaskDAG
+                workspace={activeWorkspace}
+                tasks={data?.tasks ?? []}
+                openGates={data?.open_gates ?? []}
+                onForkDebate={handleForkDebate}
+                onNewTask={openNewTaskModal}
+                onOpenGates={() => setTab('gates')}
+                onSeedDemo={isReadOnlyDemo ? undefined : () => void handleSeedDemo()}
+                onRefresh={() => load()}
+                onNotify={notify}
+                readOnly={isReadOnlyDemo}
+              />
+            )}
+            {tab === 'gates' && (
+              <GateInbox
+                openGates={data?.open_gates ?? []}
+                resolvedGates={data?.resolved_gates ?? []}
+                onResolve={handleResolveGate}
+                readOnly={isReadOnlyDemo}
+              />
+            )}
+            {tab === 'artifacts' && (
+              <ArtifactDiff workspace={activeWorkspace} artifacts={data?.artifacts ?? []} />
+            )}
+            {tab === 'timeline' && (
+              <EventTimeline events={data?.events ?? []} onReplay={handleReplay} readOnly={isReadOnlyDemo} />
+            )}
+            {tab === 'agents' && (
+              <AgentsPanel
+                workspace={activeWorkspace}
+                readOnly={isReadOnlyDemo}
+                onChanged={() => void load()}
+                onNotify={notify}
+                onError={setError}
+              />
+            )}
+          </Suspense>
         </section>
       </main>
 

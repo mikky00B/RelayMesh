@@ -3,6 +3,7 @@ import type {
   ArtifactVersion,
   AuthStatus,
   OverviewResponse,
+  TaskMessage,
   UserDevice,
   WorkspaceAgent,
   WorkspaceItem,
@@ -152,6 +153,45 @@ export async function forkTask(
   payload: { workspace_id: string; mode: 'debate' | 'replay'; agents?: string[]; from_seq?: number }
 ): Promise<{ forked_task_ids: string[] }> {
   const res = await fetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/fork`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function fetchTaskMessages(workspace: string, taskId: string): Promise<TaskMessage[]> {
+  const res = await fetch(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/messages?workspace=${encodeURIComponent(workspace)}`,
+    { credentials: 'same-origin' }
+  );
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  const data = (await res.json()) as TaskMessage[] | { messages?: TaskMessage[] };
+  if (Array.isArray(data)) return data;
+  return data.messages ?? [];
+}
+
+export async function completeTask(
+  taskId: string,
+  payload: { workspace_id: string; summary?: string; actor_id?: string }
+): Promise<{ ok: boolean; event_id: string; seq: number; unblocked_task_ids: string[] }> {
+  const res = await fetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/complete`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function retryTask(
+  taskId: string,
+  payload: { workspace_id: string; reason?: string; actor_id?: string }
+): Promise<{ ok: boolean; event_id: string; seq: number }> {
+  const res = await fetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/retry`, {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },

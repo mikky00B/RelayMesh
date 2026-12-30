@@ -445,13 +445,23 @@ func applyProjectionTx(ctx context.Context, tx *sql.Tx, env core.EventEnvelope) 
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return err
 		}
-		nextState := core.TaskStateFailed
 		if p.Retryable {
-			nextState = core.TaskStateQueued
+			_, err := tx.ExecContext(ctx, `
+				UPDATE tasks_view
+				SET state = ?,
+				    wake_status = '',
+				    wake_run_ref = '',
+				    wake_duration_ms = 0,
+				    wake_summary = '',
+				    updated_seq = ?
+				WHERE task_id = ? AND workspace_id = ?`,
+				core.TaskStateQueued, env.Seq, p.TaskID, env.WorkspaceID,
+			)
+			return err
 		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE tasks_view SET state = ?, updated_seq = ? WHERE task_id = ? AND workspace_id = ?`,
-			nextState, env.Seq, p.TaskID, env.WorkspaceID,
+			core.TaskStateFailed, env.Seq, p.TaskID, env.WorkspaceID,
 		)
 		return err
 
@@ -1921,34 +1931,173 @@ func (s *Store) ListRunnableTasks(ctx context.Context, workspaceID string) ([]co
 	return runnable, nil
 }
 
+// TaskMessage represents a thread coordination message stored in messages_view.
+type TaskMessage struct {
+	MessageID    string             `json:"message_id"`
+	WorkspaceID  string             `json:"workspace_id"`
+	ThreadID     string             `json:"thread_id"`
+	TaskID       string             `json:"task_id,omitempty"`
+	AuthorID     string             `json:"author_id"`
+	Body         string             `json:"body"`
+	Mentions     []string           `json:"mentions,omitempty"`
+	ArtifactRefs []core.ArtifactRef `json:"artifact_refs,omitempty"`
+	Tainted      bool               `json:"tainted"`
+	Seq          int64              `json:"seq"`
+	TS           string             `json:"ts,omitempty"`
+}
+
+// ListTaskMessages returns messages for taskID in workspaceID from messages_view ordered by seq ASC.
+func (s *Store) ListTaskMessages(ctx context.Context, workspaceID, taskID string) ([]TaskMessage, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, errors.New("task_id cannot be empty")
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.message_id, m.workspace_id, m.thread_id, COALESCE(m.task_id, ''),
+		       m.author_id, m.body, m.mentions_json, m.artifact_refs_json,
+		       m.tainted, m.created_seq, COALESCE(e.ts, '')
+		FROM messages_view m
+		LEFT JOIN events e ON e.workspace_id = m.workspace_id AND e.seq = m.created_seq
+		WHERE m.workspace_id = ? AND (m.task_id = ? OR m.thread_id = ?)
+		ORDER BY m.created_seq ASC`,
+		workspaceID, taskID, taskID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]TaskMessage, 0)
+	for rows.Next() {
+		var m TaskMessage
+		var mentionsJSON, refsJSON string
+		var taintedInt int
+		if err := rows.Scan(
+			&m.MessageID, &m.WorkspaceID, &m.ThreadID, &m.TaskID,
+			&m.AuthorID, &m.Body, &mentionsJSON, &refsJSON,
+			&taintedInt, &m.Seq, &m.TS,
+		); err != nil {
+			return nil, err
+		}
+		m.Tainted = taintedInt == 1
+		_ = json.Unmarshal([]byte(mentionsJSON), &m.Mentions)
+		_ = json.Unmarshal([]byte(refsJSON), &m.ArtifactRefs)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // CompleteTask emits task.completed, validates task existence, releases any active
 // task://<taskID> lease, and moves the task to completed.
 func (s *Store) CompleteTask(ctx context.Context, workspaceID, taskID, agentID, summary string, outputs []core.ArtifactRef, idem string) error {
+	_, _, err := s.CompleteTaskWithResult(ctx, workspaceID, taskID, agentID, summary, outputs, idem)
+	return err
+}
+
+// CompleteTaskWithResult emits task.completed, releases any active task://<taskID> lease,
+// and returns the persisted EventEnvelope along with newly unblocked dependent task IDs.
+func (s *Store) CompleteTaskWithResult(ctx context.Context, workspaceID, taskID, actorID, summary string, outputs []core.ArtifactRef, idem string) (core.EventEnvelope, []string, error) {
 	if workspaceID == "" {
 		workspaceID = "default"
 	}
 	if _, err := s.GetTask(ctx, workspaceID, taskID); err != nil {
-		return fmt.Errorf("task %q not found", taskID)
+		return core.EventEnvelope{}, nil, fmt.Errorf("task %q not found", taskID)
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "human:ui"
+	}
+	actorKind := core.ActorAgent
+	if strings.HasPrefix(actorID, "human:") || strings.Contains(actorID, "@") {
+		actorKind = core.ActorHuman
 	}
 	payload, _ := json.Marshal(core.TaskCompletedPayload{
 		TaskID:          taskID,
-		AgentID:         agentID,
+		AgentID:         actorID,
 		Summary:         summary,
 		OutputArtifacts: outputs,
 	})
-	_, err := s.Append(ctx, core.EventEnvelope{
+	env, err := s.Append(ctx, core.EventEnvelope{
 		WorkspaceID:    workspaceID,
 		TaskID:         taskID,
-		Actor:          core.Actor{Kind: core.ActorAgent, ID: agentID, TrustTier: core.TrustT1Sandboxed},
+		Actor:          core.Actor{Kind: actorKind, ID: actorID, TrustTier: core.TrustT1Sandboxed},
 		IdempotencyKey: idem,
 		Type:           core.EventTaskCompleted,
 		Payload:        payload,
 	})
 	if err != nil {
-		return err
+		return core.EventEnvelope{}, nil, err
 	}
 	s.releaseTaskLeaseBestEffort(ctx, workspaceID, taskID, "completed")
-	return nil
+
+	runnable, _ := s.ListRunnableTasks(ctx, workspaceID)
+	unblocked := make([]string, 0)
+	for _, t := range runnable {
+		for _, dep := range t.DependsOn {
+			if dep == taskID {
+				unblocked = append(unblocked, t.TaskID)
+				break
+			}
+		}
+	}
+	return env, unblocked, nil
+}
+
+// RequeueTask transitions a failed, blocked, or timed-out task back to queued,
+// clears stale wake error fields, releases any active task://<taskID> lease,
+// and appends a retryable task.failed event so the supervisor picks it back up cleanly.
+func (s *Store) RequeueTask(ctx context.Context, workspaceID, taskID, actorID, reason string) (core.EventEnvelope, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	task, err := s.GetTask(ctx, workspaceID, taskID)
+	if err != nil {
+		return core.EventEnvelope{}, fmt.Errorf("task %q not found", taskID)
+	}
+	canRetry := task.State == core.TaskStateFailed ||
+		task.State == core.TaskStateInputRequired ||
+		task.State == "blocked" ||
+		task.WakeStatus == "failed" ||
+		task.WakeStatus == "timed_out" ||
+		task.WakeStatus == "fallback"
+	if !canRetry {
+		return core.EventEnvelope{}, fmt.Errorf("task %q cannot be retried from state %q", taskID, task.State)
+	}
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "human:ui"
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "manual retry"
+	}
+	actorKind := core.ActorHuman
+	if strings.HasPrefix(actorID, "agent:") {
+		actorKind = core.ActorAgent
+	}
+
+	s.releaseTaskLeaseBestEffort(ctx, workspaceID, taskID, "requeued")
+
+	payload, _ := json.Marshal(core.TaskFailedPayload{
+		TaskID:    taskID,
+		AgentID:   actorID,
+		ErrorCode: "requeue",
+		Message:   reason,
+		Retryable: true,
+	})
+	env, err := s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		TaskID:      taskID,
+		Actor:       core.Actor{Kind: actorKind, ID: actorID, TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventTaskFailed,
+		Payload:     payload,
+	})
+	if err != nil {
+		return core.EventEnvelope{}, err
+	}
+	return env, nil
 }
 
 // FailTask emits task.failed (or requeues if retryable), validates task existence,
