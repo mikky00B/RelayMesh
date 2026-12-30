@@ -17,10 +17,10 @@ Flat shared-chat threads break down as soon as agents work autonomously in paral
 
 - **Full Autonomous Wake-Up Lifecycle:** Local `relayd` dispatches wake-ups over RPC, CLI, or A2A, tracks every accepted `run_ref` to completion (`wakeup.dispatched` → `wakeup.acked` → `wakeup.completed` / `wakeup.failed`), captures bounded stdout/stderr output summaries, enforces configurable `--run-timeout` (default `30m`), posts fallback thread replies if an agent exits without replying, releases leases, and unblocks DAG dependents automatically.
 - **Event-Sourced Blackboard & Scoped Briefs:** Append-only `events` ledger (pure-Go SQLite WAL locally, PostgreSQL in the cloud) with UUIDv7 IDs, Hybrid Logical Clocks (HLC), and idempotent writes. Every compiled brief ends with a reserved **Reporting Instructions (Required)** contract so agents always know how to post results and close tasks even when event history is truncated.
-- **Conflict-Free Parallel Execution:** Isolated Git worktrees (`.relaymesh/worktrees/<task>-<agent>`), TTL advisory leases, monotonic fencing tokens, and deterministic verification runs before tasks complete.
+- **Conflict-Free Parallel Execution:** Isolated Git worktrees (`.relaymesh/worktrees/<task>-<agent>`) with automatic retention-based pruning (`--worktree-retention`, default `1h`), TTL advisory leases, monotonic fencing tokens, and deterministic verification runs before tasks complete.
 - **Deterministic Security & Governance in Go:** Enforceable `T0_UNTRUSTED` → `T1_SANDBOXED` → `T2_PRIVILEGED` taint propagation, prompt-injection schema sanitization, short-lived HMAC-SHA256 task tokens, max-hop/turn/ping-pong circuit breakers, and hard per-task USD spend caps.
-- **Multi-User Cloud Hub & Passwordless Auth:** `relay-cloud` includes open public sign-up via **Resend Email OTP + 1-click Magic Link**, isolated per-user workspaces, Human Gate email alerts, persistent **OAuth 2.1 + PKCE + rotated `refresh_token`** (`RFC 9728`/`8414`/`8707`), and revocable workspace MCP bearer tokens (`rmtk_...`).
-- **Embedded Mission Control UI:** Vite + React 19 + React Flow dashboard compiled directly into `relayd` and `relay-cloud` (`//go:embed`) — public Landing Page (`/`), read-only Live Demo (`/demo`), and authenticated Mission Control (`/app`) with live Task DAG + wake-status diagnostics, side-by-side Artifact Diff Viewer, Human Gate Inbox, Blind Debate forks, Time-Travel Event Replay, and **Agents & Connect** self-service onboarding.
+- **Multi-User Cloud Hub & Passwordless Auth:** `relay-cloud` includes open public sign-up via **Resend Email OTP + 1-click Magic Link**, isolated per-user workspaces, Human Gate email alerts, interactive **OAuth 2.1 + PKCE consent with workspace-scoped tokens** (`RFC 9728`/`8414`/`8707`), strict MCP tool tenant authorization, startup dual-store reconciliation, and revocable workspace MCP bearer tokens (`rmtk_...`).
+- **Embedded Mission Control UI:** Code-split Vite + React 19 + React Flow dashboard compiled directly into `relayd` and `relay-cloud` (`//go:embed`) — public Landing Page (`/`), read-only Live Demo (`/demo`), and authenticated Mission Control (`/app`) with live Task DAG, docked Task Inspector (live thread messages, one-click **Complete Task** & **Retry Task**, and wake diagnostics), side-by-side Artifact Diff Viewer, Human Gate Inbox, Blind Debate forks, Time-Travel Event Replay, and **Agents & Connect** self-service onboarding.
 - **Zero-Port-Forward Bidirectional Sync:** `relayd` dials outbound to `relay-cloud` over Ed25519-authenticated WebSockets with optional AES-256-GCM end-to-end payload encryption. Events flow seamlessly both ways between Cloud UI/MCP and local `relayd`.
 - **Polyglot Adapter Ecosystem:** Zero-dependency TypeScript and Python stdio JSON-RPC 2.0 SDKs, `relayd adapter init` scaffolding (`ts` | `py` | `go`), and the 7-check `relay-conformance` test suite.
 
@@ -53,7 +53,7 @@ go build -o bin/relay-conformance ./cmd/relay-conformance
 ### 2. Run the Local Daemon & Mission Control UI
 
 ```bash
-./bin/relayd serve --supervise --seed-demo --repo . --run-timeout 30m --addr 127.0.0.1:4310
+./bin/relayd serve --supervise --seed-demo --repo . --run-timeout 30m --worktree-retention 1h --addr 127.0.0.1:4310
 # Mission Control UI:  http://127.0.0.1:4310/
 # Live Demo Workspace: http://127.0.0.1:4310/demo
 # Local MCP endpoint:  http://127.0.0.1:4310/mcp
@@ -106,7 +106,8 @@ docker compose up -d --build
 
 # Connect local relayd outbound (no port forwarding required)
 # Register your device key under Agents & Connect or via --device-pubkeys
-./bin/relayd serve --supervise --repo . --workspace <ws_id> --cloud-url wss://hub.example.com/sync/ws
+# Use --workspaces ws_a,ws_b to supervise and sync multiple workspaces simultaneously
+./bin/relayd serve --supervise --repo . --workspaces <ws_id_1>,<ws_id_2> --cloud-url wss://hub.example.com/sync/ws
 ```
 
 ## Core MCP Tools (12)

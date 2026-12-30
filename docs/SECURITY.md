@@ -30,7 +30,7 @@ Every actor and artifact carries one of three monotonic trust tiers:
 - **Session Cookies:** signed HMAC-SHA256 cookies (`relaymesh_session`) with 7-day TTL and `HttpOnly; SameSite=Lax; Secure` attributes (with `Secure` set automatically over HTTPS).
 - **Per-User Workspace Isolation:**
   - Public sign-up accounts receive role `member` and an isolated personal workspace (`ws_*`).
-  - `member` requests are strictly scoped to workspaces owned in `user_workspaces` (plus read-only `GET` access to `/demo`); reading or mutating `default`, `/demo` writes, or another user's workspace returns `403 Forbidden`.
+  - `member` requests are strictly scoped to workspaces owned in `user_workspaces` (plus read-only `GET` access to `/demo`); reading or mutating `default`, `/demo` writes, or another user's workspace returns `403 Forbidden` across all REST endpoints (including task thread messages, manual task completion, and task retry) and all 12 MCP tools (`WorkspaceAuthorizer`).
   - Optional `RELAYCLOUD_ADMIN_EMAIL` and `RELAYCLOUD_UI_PASSWORD` provide operator/admin access.
 
 ## Scoped Per-Task Tokens (`internal/security/tokens.go`)
@@ -56,8 +56,11 @@ Before `T0_UNTRUSTED` JSON outputs cross into privileged steps, `SanitizeJSON`:
 - **Zero inbound ports** on developer laptops: `relayd` dials outbound to `relay-cloud`.
 - **Ed25519 device signatures** authenticate WebSocket sync sessions. Self-service registered keys in `user_devices` reject hijacking of any `device_id` already owned by another account.
 - **Optional AES-256-GCM E2E encryption** (`--sync-e2e-key`) encrypts event payloads end-to-end before leaving the local daemon.
-- **Persistent OAuth 2.1 + PKCE (S256)** (`RFC 9728` / `RFC 8414` / `RFC 8707`) protects remote Streamable HTTP MCP endpoints. Clients persist in `oauth_clients`; **SHA-256 hashes** of 24h access tokens (`rmat_...`) and 90-day rotating refresh tokens (`rmrt_...`) persist in `oauth_tokens`, and reused rotated refresh tokens are rejected (`400`).
-- **Scoped Workspace MCP Tokens (`rmtk_...`):** shown once at creation, stored as SHA-256 hashes in `workspace_tokens`, and revocable per workspace from **Agents & Connect**.
+- **Interactive OAuth 2.1 + PKCE (S256) Consent & Workspace Scoping** (`RFC 9728` / `RFC 8414` / `RFC 8707`):
+  - Unauthenticated `/oauth/authorize` requests redirect to `/app?next=/oauth/authorize...` (validated strictly against same-origin `/oauth/authorize` prefix to prevent open redirects).
+  - Authenticated users approve or deny access on a CSRF-protected (`X-Frame-Options: DENY`) consent screen and bind the grant either to a single workspace or to all workspaces they own.
+  - Clients persist in `oauth_clients`; **SHA-256 hashes** of 24h access tokens (`rmat_...`) and 90-day rotating refresh tokens (`rmrt_...`) persist in `oauth_tokens` along with bound `user_id` and `workspace_id`, and reused rotated refresh tokens are rejected (`400`).
+- **Scoped Workspace MCP Tokens (`rmtk_...`):** shown once at creation, stored as SHA-256 hashes in `workspace_tokens`, enforced on every MCP tool invocation so tokens cannot read or mutate other tenants' workspaces, and revocable per workspace from **Agents & Connect**.
 - **Stdio cleanliness:** `relayd mcp` and external adapters log strictly to `stderr`; never emit diagnostics to `stdout`.
 
 ## Reporting Vulnerabilities
