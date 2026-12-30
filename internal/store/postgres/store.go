@@ -42,10 +42,33 @@ func Open(ctx context.Context, connString, nodeID string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("apply postgres schema: %w", err)
 	}
+	if err := ensureTaskWakeColumns(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("migrate postgres tasks_view wake columns: %w", err)
+	}
 	return &Store{
 		pool:  pool,
 		clock: core.NewClock(nodeID),
 	}, nil
+}
+
+func ensureTaskWakeColumns(ctx context.Context, pool *pgxpool.Pool) error {
+	stmts := []string{
+		`ALTER TABLE tasks_view ADD COLUMN IF NOT EXISTS wake_status TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tasks_view ADD COLUMN IF NOT EXISTS wake_run_ref TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tasks_view ADD COLUMN IF NOT EXISTS wake_agent TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tasks_view ADD COLUMN IF NOT EXISTS wake_started_at TIMESTAMPTZ`,
+		`ALTER TABLE tasks_view ADD COLUMN IF NOT EXISTS wake_ended_at TIMESTAMPTZ`,
+		`ALTER TABLE tasks_view ADD COLUMN IF NOT EXISTS wake_duration_ms BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE tasks_view ADD COLUMN IF NOT EXISTS wake_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tasks_view ADD COLUMN IF NOT EXISTS wake_summary TEXT NOT NULL DEFAULT ''`,
+	}
+	for _, stmt := range stmts {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying connection pool.
@@ -155,6 +178,8 @@ func (s *Store) Append(ctx context.Context, env core.EventEnvelope) (core.EventE
 }
 
 func applyProjectionTx(ctx context.Context, tx pgx.Tx, env core.EventEnvelope) error {
+	envTS := parseEventTime(env.TS)
+
 	switch env.Type {
 	case core.EventTaskCreated:
 		var p core.TaskCreatedPayload
@@ -173,6 +198,360 @@ func applyProjectionTx(ctx context.Context, tx pgx.Tx, env core.EventEnvelope) e
 			ON CONFLICT (task_id) DO NOTHING`,
 			p.TaskID, env.WorkspaceID, p.Title, core.TaskStateQueued, nullStr(p.Contract.PreferredAgent),
 			string(depsJSON), string(contractJSON), env.Taint.Tainted, string(sourcesJSON), nullStr(p.Contract.Branch), env.Seq,
+		)
+		return err
+
+	case core.EventTaskAssigned:
+		var p struct {
+			TaskID  string `json:"task_id"`
+			AgentID string `json:"agent_id"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET assigned_agent = $1, updated_seq = $2
+			WHERE task_id = $3 AND workspace_id = $4`,
+			nullStr(p.AgentID), env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventTaskStarted, "task.claimed":
+		var p core.TaskStartedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		taskID := p.TaskID
+		if taskID == "" {
+			taskID = env.TaskID
+		}
+		agentID := p.AgentID
+		if agentID == "" {
+			agentID = env.Actor.ID
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET state = $1, assigned_agent = $2, turn_count = turn_count + 1, updated_seq = $3
+			WHERE task_id = $4 AND workspace_id = $5`,
+			core.TaskStateRunning, nullStr(agentID), env.Seq, taskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventTaskHandoffRequested:
+		var p core.TaskHandoffRequestedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		if err := mergeTaskTaintTx(ctx, tx, env.WorkspaceID, p.TaskID, env.Taint); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET state = $1, assigned_agent = $2, hop_count = $3, updated_seq = $4
+			WHERE task_id = $5 AND workspace_id = $6`,
+			core.TaskStateQueued, nullStr(p.ToAgent), p.HopCount, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventTaskCompleted:
+		var p core.TaskCompletedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view SET state = $1, updated_seq = $2 WHERE task_id = $3 AND workspace_id = $4`,
+			core.TaskStateCompleted, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventTaskFailed:
+		var p core.TaskFailedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		if p.Retryable {
+			_, err := tx.Exec(ctx, `
+				UPDATE tasks_view
+				SET state = $1,
+				    wake_status = '',
+				    wake_run_ref = '',
+				    wake_started_at = NULL,
+				    wake_ended_at = NULL,
+				    wake_duration_ms = 0,
+				    wake_error = '',
+				    wake_summary = '',
+				    updated_seq = $2
+				WHERE task_id = $3 AND workspace_id = $4`,
+				core.TaskStateQueued, env.Seq, p.TaskID, env.WorkspaceID,
+			)
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view SET state = $1, updated_seq = $2 WHERE task_id = $3 AND workspace_id = $4`,
+			core.TaskStateFailed, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupDispatched:
+		var p core.WakeupDispatchedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET wake_status = 'dispatched',
+			    wake_agent = CASE WHEN $1 != '' THEN $1 ELSE wake_agent END,
+			    wake_started_at = $2,
+			    wake_ended_at = NULL,
+			    wake_error = '',
+			    updated_seq = $3
+			WHERE task_id = $4 AND workspace_id = $5`,
+			p.AgentID, envTS, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupAcked:
+		var p core.WakeupAckedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		if env.TaskID == "" {
+			return nil
+		}
+		wakeStatus := "running"
+		wakeErr := ""
+		if !p.Accepted {
+			wakeStatus = "fallback"
+			wakeErr = p.FallbackReason
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET wake_status = $1,
+			    wake_agent = CASE WHEN $2 != '' THEN $2 ELSE wake_agent END,
+			    wake_run_ref = CASE WHEN $3 != '' THEN $3 ELSE wake_run_ref END,
+			    wake_started_at = COALESCE(wake_started_at, $4),
+			    wake_error = CASE WHEN $5 != '' THEN $5 ELSE wake_error END,
+			    state = CASE WHEN $6 AND state = $7 THEN $8 ELSE state END,
+			    updated_seq = $9
+			WHERE task_id = $10 AND workspace_id = $11`,
+			wakeStatus, p.AgentID, p.RunRef, envTS, wakeErr,
+			p.Accepted, core.TaskStateQueued, core.TaskStateRunning,
+			env.Seq, env.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupFallbackToHuman:
+		var p core.WakeupFallbackPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET wake_status = 'fallback',
+			    wake_agent = CASE WHEN $1 != '' THEN $1 ELSE wake_agent END,
+			    wake_ended_at = $2,
+			    wake_error = $3,
+			    wake_summary = $3,
+			    updated_seq = $4
+			WHERE task_id = $5 AND workspace_id = $6`,
+			p.AgentID, envTS, p.Reason, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupCompleted:
+		var p core.WakeupCompletedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET wake_status = 'completed',
+			    wake_agent = CASE WHEN $1 != '' THEN $1 ELSE wake_agent END,
+			    wake_run_ref = $2,
+			    wake_ended_at = $3,
+			    wake_duration_ms = $4,
+			    wake_error = '',
+			    wake_summary = $5,
+			    updated_seq = $6
+			WHERE task_id = $7 AND workspace_id = $8`,
+			p.AgentID, p.RunRef, envTS, p.DurationMs, p.OutputSummary, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventWakeupFailed:
+		var p core.WakeupFailedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		wakeStatus := "failed"
+		if p.Reason == "timeout" {
+			wakeStatus = "timed_out"
+		}
+		summary := p.OutputSummary
+		if summary == "" {
+			summary = p.Reason
+		} else if p.Reason != "" && !strings.Contains(summary, p.Reason) {
+			summary = p.Reason + ": " + summary
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET wake_status = $1,
+			    wake_agent = CASE WHEN $2 != '' THEN $2 ELSE wake_agent END,
+			    wake_run_ref = $3,
+			    wake_ended_at = $4,
+			    wake_duration_ms = $5,
+			    wake_error = $6,
+			    wake_summary = $7,
+			    updated_seq = $8
+			WHERE task_id = $9 AND workspace_id = $10`,
+			wakeStatus, p.AgentID, p.RunRef, envTS, p.DurationMs, p.Reason, summary, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventLeaseAcquired:
+		var p core.LeaseAcquiredPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		expTS := parseEventTime(p.ExpiresAt)
+		_, err := tx.Exec(ctx, `
+			INSERT INTO leases_view (lease_id, workspace_id, resource_uri, holder_id, task_id, fencing_token, expires_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (resource_uri) DO UPDATE SET
+				lease_id = EXCLUDED.lease_id,
+				workspace_id = EXCLUDED.workspace_id,
+				holder_id = EXCLUDED.holder_id,
+				task_id = EXCLUDED.task_id,
+				fencing_token = EXCLUDED.fencing_token,
+				expires_at = EXCLUDED.expires_at`,
+			p.LeaseID, env.WorkspaceID, p.ResourceURI, p.HolderID, p.TaskID, p.FencingToken, expTS,
+		)
+		return err
+
+	case core.EventLeaseReleased, core.EventLeaseExpired:
+		var p core.LeaseReleasedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		if p.LeaseID != "" {
+			_, err := tx.Exec(ctx, `DELETE FROM leases_view WHERE lease_id = $1 AND workspace_id = $2`, p.LeaseID, env.WorkspaceID)
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM leases_view WHERE resource_uri = $1 AND workspace_id = $2`, p.ResourceURI, env.WorkspaceID)
+		return err
+
+	case core.EventArtifactCreated:
+		var p core.ArtifactCreatedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		sourcesJSON, _ := json.Marshal(env.Taint.Sources)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO artifacts_view (
+				artifact_id, workspace_id, kind, title, latest_version, mime_type, tainted, taint_sources, updated_seq
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+			ON CONFLICT (artifact_id) DO UPDATE SET
+				latest_version = GREATEST(artifacts_view.latest_version, EXCLUDED.latest_version),
+				tainted = artifacts_view.tainted OR EXCLUDED.tainted,
+				updated_seq = EXCLUDED.updated_seq`,
+			p.ArtifactID, env.WorkspaceID, p.Kind, p.Title, p.Version, p.MimeType,
+			env.Taint.Tainted, string(sourcesJSON), env.Seq,
+		); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO artifact_versions (
+				artifact_id, version, base_version, patch_format, content_or_patch, sha256, author_id, tainted, taint_sources, created_seq
+			) VALUES ($1,$2,NULL,'replace',$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (artifact_id, version) DO NOTHING`,
+			p.ArtifactID, p.Version, p.Content, p.SHA256, env.Actor.ID,
+			env.Taint.Tainted, string(sourcesJSON), env.Seq,
+		)
+		return err
+
+	case core.EventArtifactPatched:
+		var p core.ArtifactPatchedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		sourcesJSON, _ := json.Marshal(env.Taint.Sources)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO artifact_versions (
+				artifact_id, version, base_version, patch_format, content_or_patch, sha256, author_id, tainted, taint_sources, created_seq
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			ON CONFLICT (artifact_id, version) DO NOTHING`,
+			p.ArtifactID, p.NewVersion, p.BaseVersion, p.PatchFormat, p.Patch, p.SHA256, env.Actor.ID,
+			env.Taint.Tainted, string(sourcesJSON), env.Seq,
+		); err != nil {
+			return err
+		}
+		existing, err := loadArtifactTaintTx(ctx, tx, env.WorkspaceID, p.ArtifactID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				existing = core.Taint{}
+			} else {
+				return err
+			}
+		}
+		merged := core.PropagateTaint(env.Actor.TrustTier, []core.Taint{existing, env.Taint}, "")
+		mergedJSON, _ := json.Marshal(merged.Sources)
+		_, err = tx.Exec(ctx, `
+			UPDATE artifacts_view
+			SET latest_version = GREATEST(latest_version, $1),
+			    tainted = $2,
+			    taint_sources = $3,
+			    updated_seq = $4
+			WHERE artifact_id = $5 AND workspace_id = $6`,
+			p.NewVersion, merged.Tainted, string(mergedJSON), env.Seq, p.ArtifactID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventVerificationStarted:
+		var p core.VerificationStartedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view SET state = $1, updated_seq = $2 WHERE task_id = $3 AND workspace_id = $4`,
+			core.TaskStateVerifying, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventVerificationPassed:
+		var p core.VerificationPassedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view SET state = $1, updated_seq = $2 WHERE task_id = $3 AND workspace_id = $4`,
+			core.TaskStateCompleted, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventVerificationFailed:
+		var p core.VerificationFailedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		nextState := core.TaskStateFailed
+		if p.RetryEligible {
+			nextState = core.TaskStateQueued
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view SET state = $1, updated_seq = $2 WHERE task_id = $3 AND workspace_id = $4`,
+			nextState, env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventTaskSpendRecorded:
+		var p core.TaskSpendPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view SET cost_usd = $1, updated_seq = $2 WHERE task_id = $3 AND workspace_id = $4`,
+			p.TotalCostUSD, env.Seq, p.TaskID, env.WorkspaceID,
 		)
 		return err
 
@@ -201,14 +580,104 @@ func applyProjectionTx(ctx context.Context, tx pgx.Tx, env core.EventEnvelope) e
 			return err
 		}
 		resJSON, _ := json.Marshal(p)
-		_, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			UPDATE gates_view SET status = 'resolved', resolution_json = $1, resolved_seq = $2
 			WHERE gate_id = $3 AND workspace_id = $4`,
 			string(resJSON), env.Seq, p.GateID, env.WorkspaceID,
+		); err != nil {
+			return err
+		}
+		if p.TaskID != "" {
+			nextState := core.TaskStateQueued
+			switch p.Decision {
+			case "abort":
+				nextState = core.TaskStateCancelled
+			case "reject":
+				nextState = core.TaskStateFailed
+			case "approve", "edit_and_resume":
+				nextState = core.TaskStateQueued
+			}
+			_, err := tx.Exec(ctx, `
+				UPDATE tasks_view SET state = $1, updated_seq = $2 WHERE task_id = $3 AND workspace_id = $4`,
+				nextState, env.Seq, p.TaskID, env.WorkspaceID,
+			)
+			return err
+		}
+
+	case core.EventDecisionPinned:
+		var p core.DecisionPinnedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO decisions_view (decision_id, workspace_id, scope, statement, rationale, supersedes_id, created_seq)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (decision_id) DO NOTHING`,
+			p.DecisionID, env.WorkspaceID, p.Scope, p.Statement, nullStr(p.Rationale), nullStr(p.SupersedesID), env.Seq,
+		)
+		return err
+
+	case core.EventMessagePosted:
+		var p core.MessagePostedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		mentionsJSON, _ := json.Marshal(p.Mentions)
+		refsJSON, _ := json.Marshal(p.ArtifactRefs)
+		threadID := p.ThreadID
+		if threadID == "" {
+			threadID = "thread_general"
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO messages_view (message_id, workspace_id, thread_id, task_id, author_id, body, mentions_json, artifact_refs_json, tainted, created_seq)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			ON CONFLICT (message_id) DO NOTHING`,
+			p.MessageID, env.WorkspaceID, threadID, nullStr(p.TaskID), env.Actor.ID, p.Body,
+			string(mentionsJSON), string(refsJSON), env.Taint.Tainted, env.Seq,
 		)
 		return err
 	}
 	return nil
+}
+
+func parseEventTime(raw string) time.Time {
+	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return parsed.UTC()
+	}
+	return time.Now().UTC()
+}
+
+func loadArtifactTaintTx(ctx context.Context, tx pgx.Tx, workspaceID, artifactID string) (core.Taint, error) {
+	var tainted bool
+	var sourcesJSON string
+	err := tx.QueryRow(ctx, `
+		SELECT tainted, taint_sources::text FROM artifacts_view WHERE artifact_id = $1 AND workspace_id = $2`,
+		artifactID, workspaceID,
+	).Scan(&tainted, &sourcesJSON)
+	if err != nil {
+		return core.Taint{}, err
+	}
+	var sources []string
+	_ = json.Unmarshal([]byte(sourcesJSON), &sources)
+	return core.Taint{Tainted: tainted, Sources: sources}, nil
+}
+
+func mergeTaskTaintTx(ctx context.Context, tx pgx.Tx, workspaceID, taskID string, incoming core.Taint) error {
+	if !incoming.Tainted {
+		return nil
+	}
+	var existingTainted bool
+	var existingJSON string
+	if err := tx.QueryRow(ctx, `SELECT tainted, taint_sources::text FROM tasks_view WHERE task_id = $1 AND workspace_id = $2`, taskID, workspaceID).Scan(&existingTainted, &existingJSON); err != nil {
+		return nil
+	}
+	var existingSources []string
+	_ = json.Unmarshal([]byte(existingJSON), &existingSources)
+	merged := core.PropagateTaint(core.TrustT1Sandboxed, []core.Taint{{Tainted: existingTainted, Sources: existingSources}, incoming}, "")
+	mergedJSON, _ := json.Marshal(merged.Sources)
+	_, err := tx.Exec(ctx, `UPDATE tasks_view SET tainted = $1, taint_sources = $2 WHERE task_id = $3 AND workspace_id = $4`,
+		merged.Tainted, string(mergedJSON), taskID, workspaceID)
+	return err
 }
 
 // ListEventsSince returns events with seq > afterSeq ordered ascending.
@@ -344,7 +813,43 @@ func (s *Store) WorkspaceStats(ctx context.Context, workspaceID string) (sqlite.
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM artifacts_view WHERE workspace_id = $1`, workspaceID).Scan(&stats.ArtifactCount)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM leases_view WHERE workspace_id = $1`, workspaceID).Scan(&stats.ActiveLeases)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM gates_view WHERE workspace_id = $1 AND status = 'open'`, workspaceID).Scan(&stats.OpenGates)
+
+	rows, err := s.pool.Query(ctx, `SELECT state, COUNT(*) FROM tasks_view WHERE workspace_id = $1 GROUP BY state`, workspaceID)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var state string
+			var cnt int
+			if err := rows.Scan(&state, &cnt); err == nil {
+				stats.TasksByState[state] = cnt
+			}
+		}
+	}
 	return stats, nil
+}
+
+// ListWorkspaces returns sorted distinct workspace IDs recorded in events or tenants, always including "default".
+func (s *Store) ListWorkspaces(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT workspace_id FROM (
+			SELECT workspace_id FROM events
+			UNION
+			SELECT workspace_id FROM tenants
+		) sub ORDER BY workspace_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{"default": true}
+	out := []string{"default"}
+	for rows.Next() {
+		var ws string
+		if err := rows.Scan(&ws); err == nil && ws != "" && !seen[ws] {
+			seen[ws] = true
+			out = append(out, ws)
+		}
+	}
+	return out, rows.Err()
 }
 
 func getEventByIdempotencyTx(ctx context.Context, tx pgx.Tx, workspaceID, key string) (core.EventEnvelope, bool, error) {

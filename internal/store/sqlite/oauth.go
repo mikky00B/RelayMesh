@@ -71,16 +71,17 @@ func (s *Store) SaveOAuthToken(ctx context.Context, t core.OAuthTokenRecord) err
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO oauth_tokens (token_hash, token_kind, client_id, user_id, resource, scopes_json, expires_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO oauth_tokens (token_hash, token_kind, client_id, user_id, workspace_id, resource, scopes_json, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(token_hash) DO UPDATE SET
 			token_kind = excluded.token_kind,
 			client_id = excluded.client_id,
 			user_id = excluded.user_id,
+			workspace_id = excluded.workspace_id,
 			resource = excluded.resource,
 			scopes_json = excluded.scopes_json,
 			expires_at = excluded.expires_at`,
-		t.TokenHash, t.Kind, t.ClientID, t.UserID, t.Resource, string(scopesJSON),
+		t.TokenHash, t.Kind, t.ClientID, t.UserID, t.WorkspaceID, t.Resource, string(scopesJSON),
 		t.ExpiresAt.UTC().Format(time.RFC3339Nano), nowStr,
 	)
 	if err != nil {
@@ -94,10 +95,10 @@ func (s *Store) GetOAuthToken(ctx context.Context, tokenHash string) (core.OAuth
 	var rec core.OAuthTokenRecord
 	var scopesJSON, expiresAt string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT token_hash, token_kind, client_id, user_id, resource, scopes_json, expires_at
+		SELECT token_hash, token_kind, client_id, user_id, COALESCE(workspace_id, ''), resource, scopes_json, expires_at
 		FROM oauth_tokens
 		WHERE token_hash = ?`, tokenHash,
-	).Scan(&rec.TokenHash, &rec.Kind, &rec.ClientID, &rec.UserID, &rec.Resource, &scopesJSON, &expiresAt)
+	).Scan(&rec.TokenHash, &rec.Kind, &rec.ClientID, &rec.UserID, &rec.WorkspaceID, &rec.Resource, &scopesJSON, &expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return core.OAuthTokenRecord{}, false, nil
 	}

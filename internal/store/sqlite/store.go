@@ -94,11 +94,44 @@ func Open(dbPath, nodeID string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate tasks_view wake columns: %w", err)
 	}
+	if err := ensureOAuthTokenColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate oauth_tokens columns: %w", err)
+	}
 
 	return &Store{
 		db:    db,
 		clock: core.NewClock(nodeID),
 	}, nil
+}
+
+func ensureOAuthTokenColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(oauth_tokens)`)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !existing["workspace_id"] {
+		if _, err := db.Exec(`ALTER TABLE oauth_tokens ADD COLUMN workspace_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ensureTaskWakeColumns(db *sql.DB) error {

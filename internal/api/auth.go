@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mikky00B/RelayMesh/internal/core"
 	mailpkg "github.com/mikky00B/RelayMesh/internal/mail"
 )
 
@@ -141,6 +142,53 @@ func (c *codeLimiter) allow(ip, email string) bool {
 
 func (h *Handler) authEnabled() bool {
 	return h.cfg.AuthPassword != "" || h.cfg.Mailer != nil
+}
+
+// AuthEnabled reports whether session/password/email authentication is active on this Handler.
+func (h *Handler) AuthEnabled() bool {
+	return h.authEnabled()
+}
+
+// ResolveSessionUserID validates the request's session cookie (or operator bearer header)
+// and returns the authenticated userID when present.
+func (h *Handler) ResolveSessionUserID(r *http.Request) (string, bool) {
+	p, ok := h.requestPrincipal(r)
+	if !ok || p.UserID == "" {
+		return "", false
+	}
+	return p.UserID, true
+}
+
+// ResolveSessionWorkspaces validates the request's session cookie (or operator bearer header)
+// and returns the authenticated userID along with the workspaces they are permitted to authorize.
+func (h *Handler) ResolveSessionWorkspaces(r *http.Request) (string, []core.Workspace, bool) {
+	p, ok := h.requestPrincipal(r)
+	if !ok || p.UserID == "" {
+		return "", nil, false
+	}
+	if p.Role == "member" {
+		recs, err := h.store.ListUserWorkspaces(r.Context(), p.UserID)
+		if err != nil {
+			return p.UserID, nil, true
+		}
+		out := make([]core.Workspace, 0, len(recs))
+		for _, rec := range recs {
+			out = append(out, core.Workspace{WorkspaceID: rec.WorkspaceID, Name: rec.Name})
+		}
+		return p.UserID, out, true
+	}
+	wsIDs, err := h.store.ListWorkspaces(r.Context())
+	if err != nil {
+		return p.UserID, []core.Workspace{{WorkspaceID: "default", Name: "default"}}, true
+	}
+	out := make([]core.Workspace, 0, len(wsIDs))
+	for _, id := range wsIDs {
+		if id == h.cfg.DemoWorkspace {
+			continue
+		}
+		out = append(out, core.Workspace{WorkspaceID: id, Name: id})
+	}
+	return p.UserID, out, true
 }
 
 func (h *Handler) emailAuthEnabled() bool {

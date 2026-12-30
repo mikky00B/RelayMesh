@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/mikky00B/RelayMesh/internal/core"
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
 )
@@ -376,4 +377,251 @@ type roundTripFunc func(req *http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestOAuthSessionConsentLoginRedirectAndWorkspaceBinding(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "oauth_consent.db"), "oauth-consent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	alice, wsAlice1, err := store.UpsertUserAndEnsureWorkspace(ctx, "alice@example.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsAlice2, err := store.CreateUserWorkspace(ctx, alice.UserID, "Alice Second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wsBob, err := store.UpsertUserAndEnsureWorkspace(ctx, "bob@example.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mcpSrv := mcpserver.NewWithOptions(store, mcpserver.Options{
+		WorkspaceAuthorizer: func(ctx context.Context, ti *auth.TokenInfo, workspaceID string) (string, error) {
+			ws := strings.TrimSpace(workspaceID)
+			if ws == "" {
+				defWS, err := store.UserDefaultWorkspace(ctx, ti.UserID)
+				if err != nil {
+					return "", err
+				}
+				ws = defWS
+			}
+			ok, err := store.UserCanAccessWorkspace(ctx, ti.UserID, ws)
+			if err != nil || !ok {
+				return "", auth.ErrInvalidToken
+			}
+			return ws, nil
+		},
+	})
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+		return mcpSrv
+	}, &mcp.StreamableHTTPOptions{Stateless: true})
+
+	var activeUser string
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	oauth := NewOAuthServer(OAuthConfig{
+		IssuerURL:        srv.URL,
+		ResourceURL:      srv.URL + "/mcp",
+		Scopes:           []string{"mcp:tools"},
+		TokenTTL:         10 * time.Minute,
+		Store:            store,
+		LoginRedirectURL: "/app",
+		ResolveSessionUser: func(_ *http.Request) (string, []core.Workspace, bool) {
+			if activeUser == "" {
+				return "", nil, false
+			}
+			return activeUser, []core.Workspace{
+				{WorkspaceID: wsAlice1.WorkspaceID, Name: wsAlice1.Name},
+				{WorkspaceID: wsAlice2.WorkspaceID, Name: wsAlice2.Name},
+			}, true
+		},
+	})
+	oauth.Mount(mux, mcpHandler)
+
+	// Register client
+	regRes, err := http.Post(srv.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"ChatGPT Web","redirect_uris":["https://chatgpt.com/oauth/callback"]}`))
+	if err != nil || regRes.StatusCode != http.StatusCreated {
+		t.Fatalf("register failed: %d %v", regRes.StatusCode, err)
+	}
+	var regOut struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(regRes.Body).Decode(&regOut)
+	regRes.Body.Close()
+
+	verifier := "consent-pkce-verifier-1234567890"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	authQuery := url.Values{
+		"client_id":             {regOut.ClientID},
+		"redirect_uri":          {"https://chatgpt.com/oauth/callback"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {srv.URL + "/mcp"},
+		"state":                 {"st_123"},
+	}.Encode()
+	authPath := "/oauth/authorize?" + authQuery
+
+	noRedirect := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// 1. Unauthenticated GET /oauth/authorize -> 302 redirect to /app?next=%2Foauth%2Fauthorize...
+	unauthRes, err := noRedirect.Get(srv.URL + authPath)
+	if err != nil || unauthRes.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 redirect to login, got %d %v", unauthRes.StatusCode, err)
+	}
+	loginLoc := unauthRes.Header.Get("Location")
+	unauthRes.Body.Close()
+	parsedLogin, err := url.Parse(loginLoc)
+	if err != nil || parsedLogin.Path != "/app" || parsedLogin.Query().Get("next") != authPath {
+		t.Fatalf("unexpected login redirect location %q (expected next=%q)", loginLoc, authPath)
+	}
+
+	// 2. Authenticated GET /oauth/authorize -> 200 HTML consent page with csrf_token & workspace options
+	activeUser = alice.UserID
+	consentRes, err := noRedirect.Get(srv.URL + authPath)
+	if err != nil || consentRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 consent page, got %d %v", consentRes.StatusCode, err)
+	}
+	htmlBytes, _ := io.ReadAll(consentRes.Body)
+	consentRes.Body.Close()
+	htmlBody := string(htmlBytes)
+	if !strings.Contains(htmlBody, "ChatGPT Web") || !strings.Contains(htmlBody, wsAlice2.WorkspaceID) {
+		t.Fatalf("consent HTML missing client name or workspaces:\n%s", htmlBody)
+	}
+
+	// Extract csrf_token from hidden input
+	const marker = `name="csrf_token" value="`
+	idx := strings.Index(htmlBody, marker)
+	if idx < 0 {
+		t.Fatalf("csrf_token input not found in consent HTML")
+	}
+	rest := htmlBody[idx+len(marker):]
+	csrfToken := rest[:strings.IndexByte(rest, '"')]
+
+	// 3. Attempting POST with another user's workspace (wsBob) is rejected with 403
+	badForm := url.Values{
+		"csrf_token":            {csrfToken},
+		"client_id":             {regOut.ClientID},
+		"redirect_uri":          {"https://chatgpt.com/oauth/callback"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {srv.URL + "/mcp"},
+		"state":                 {"st_123"},
+		"workspace_id":          {wsBob.WorkspaceID},
+		"decision":              {"approve"},
+	}
+	badPost, err := noRedirect.PostForm(srv.URL+"/oauth/authorize", badForm)
+	if err != nil || badPost.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 selecting unowned workspace, got %d %v", badPost.StatusCode, err)
+	}
+	badPost.Body.Close()
+
+	// 4. Fresh GET + valid POST binding specifically to wsAlice2
+	consentRes2, _ := noRedirect.Get(srv.URL + authPath)
+	b2, _ := io.ReadAll(consentRes2.Body)
+	consentRes2.Body.Close()
+	rest2 := string(b2)[strings.Index(string(b2), marker)+len(marker):]
+	csrfToken2 := rest2[:strings.IndexByte(rest2, '"')]
+
+	okForm := url.Values{
+		"csrf_token":            {csrfToken2},
+		"client_id":             {regOut.ClientID},
+		"redirect_uri":          {"https://chatgpt.com/oauth/callback"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {srv.URL + "/mcp"},
+		"state":                 {"st_123"},
+		"workspace_id":          {wsAlice2.WorkspaceID},
+		"decision":              {"approve"},
+	}
+	approveRes, err := noRedirect.PostForm(srv.URL+"/oauth/authorize", okForm)
+	if err != nil || approveRes.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 callback redirect on approve, got %d %v", approveRes.StatusCode, err)
+	}
+	cbLoc, _ := url.Parse(approveRes.Header.Get("Location"))
+	approveRes.Body.Close()
+	code := cbLoc.Query().Get("code")
+	if code == "" || cbLoc.Query().Get("state") != "st_123" {
+		t.Fatalf("missing code or state in callback: %s", cbLoc)
+	}
+
+	// Exchange code for tokens and verify UserID + WorkspaceID persisted & enforced
+	tokRes, err := http.PostForm(srv.URL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"client_id":     {regOut.ClientID},
+		"redirect_uri":  {"https://chatgpt.com/oauth/callback"},
+		"code_verifier": {verifier},
+		"resource":      {srv.URL + "/mcp"},
+	})
+	if err != nil || tokRes.StatusCode != http.StatusOK {
+		t.Fatalf("token exchange failed: %d %v", tokRes.StatusCode, err)
+	}
+	var tokOut struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		WorkspaceID  string `json:"workspace_id"`
+	}
+	_ = json.NewDecoder(tokRes.Body).Decode(&tokOut)
+	tokRes.Body.Close()
+	if tokOut.WorkspaceID != wsAlice2.WorkspaceID {
+		t.Fatalf("expected token response workspace_id=%s, got %q", wsAlice2.WorkspaceID, tokOut.WorkspaceID)
+	}
+
+	dbRec, found, err := store.GetOAuthToken(ctx, sha256Hex(tokOut.AccessToken))
+	if err != nil || !found || dbRec.UserID != alice.UserID || dbRec.WorkspaceID != wsAlice2.WorkspaceID {
+		t.Fatalf("expected persisted OAuth token bound to user=%s ws=%s, got found=%v rec=%+v err=%v",
+			alice.UserID, wsAlice2.WorkspaceID, found, dbRec, err)
+	}
+
+	// Connect MCP client with bound OAuth access token:
+	// - empty workspace_id defaults to wsAlice2
+	// - wsAlice1 (even though owned by Alice!) and wsBob are rejected because token is scoped to wsAlice2
+	hc := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			clone := req.Clone(req.Context())
+			clone.Header.Set("Authorization", "Bearer "+tokOut.AccessToken)
+			return http.DefaultTransport.RoundTrip(clone)
+		}),
+	}
+	mc := mcp.NewClient(&mcp.Implementation{Name: "chatgpt-web", Version: "1.0.0"}, nil)
+	cs, err := mc.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", HTTPClient: hc}, nil)
+	if err != nil {
+		t.Fatalf("MCP connect failed: %v", err)
+	}
+	defer cs.Close()
+
+	createRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "task_create",
+		Arguments: map[string]any{
+			"task_id":   "t_oauth_bound",
+			"title":     "Consent-bound task",
+			"goal":      "Lands in wsAlice2",
+			"author_id": "chatgpt-web",
+		},
+	})
+	if err != nil || createRes.IsError {
+		t.Fatalf("expected task_create to succeed in bound workspace, got err=%v res=%+v", err, createRes)
+	}
+	if _, err := store.GetTask(ctx, wsAlice2.WorkspaceID, "t_oauth_bound"); err != nil {
+		t.Fatalf("expected task in %s: %v", wsAlice2.WorkspaceID, err)
+	}
+
+	crossRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "workspace_brief",
+		Arguments: map[string]any{
+			"workspace_id": wsBob.WorkspaceID,
+			"agent_id":     "chatgpt-web",
+		},
+	})
+	if err == nil && (crossRes == nil || !crossRes.IsError) {
+		t.Fatalf("expected cross-tenant MCP call to %s to be rejected", wsBob.WorkspaceID)
+	}
 }

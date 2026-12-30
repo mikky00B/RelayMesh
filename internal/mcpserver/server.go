@@ -3,7 +3,9 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mikky00B/RelayMesh/internal/core"
@@ -17,10 +19,15 @@ const (
 	ServerVersion = "0.1.0"
 )
 
-// Options configures optional hooks for the MCP server (e.g. deterministic verification checks).
+// WorkspaceAuthorizer validates whether tokenInfo may access workspaceID and returns
+// the resolved workspace ID (for example, defaulting an empty workspaceID to the user's primary workspace).
+type WorkspaceAuthorizer func(ctx context.Context, tokenInfo *auth.TokenInfo, workspaceID string) (resolvedWorkspaceID string, err error)
+
+// Options configures optional hooks for the MCP server (e.g. deterministic verification checks and workspace tenant scoping).
 type Options struct {
-	VerifierChecks []verifier.Check
-	RepoRoot       string
+	VerifierChecks      []verifier.Check
+	RepoRoot            string
+	WorkspaceAuthorizer WorkspaceAuthorizer
 }
 
 // New creates a configured MCP server exposing all 12 RelayMesh tools.
@@ -28,27 +35,63 @@ func New(store *sqlite.Store) *mcp.Server {
 	return NewWithOptions(store, Options{})
 }
 
-// NewWithOptions creates a configured MCP server with optional verification hooks.
+// NewWithOptions creates a configured MCP server with optional verification and workspace authorization hooks.
 func NewWithOptions(store *sqlite.Store, opts Options) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    ServerName,
 		Version: ServerVersion,
 	}, nil)
 
-	registerBriefTool(s, store)
-	registerTaskCreateTool(s, store)
-	registerTaskClaimTool(s, store)
+	registerBriefTool(s, store, opts)
+	registerTaskCreateTool(s, store, opts)
+	registerTaskClaimTool(s, store, opts)
 	registerTaskCompleteTool(s, store, opts)
-	registerTaskFailTool(s, store)
-	registerArtifactReadTool(s, store)
-	registerArtifactPatchTool(s, store)
-	registerLeaseAcquireTool(s, store)
-	registerLeaseReleaseTool(s, store)
-	registerHandoffRequestTool(s, store)
-	registerGateEscalateTool(s, store)
-	registerThreadPostTool(s, store)
+	registerTaskFailTool(s, store, opts)
+	registerArtifactReadTool(s, store, opts)
+	registerArtifactPatchTool(s, store, opts)
+	registerLeaseAcquireTool(s, store, opts)
+	registerLeaseReleaseTool(s, store, opts)
+	registerHandoffRequestTool(s, store, opts)
+	registerGateEscalateTool(s, store, opts)
+	registerThreadPostTool(s, store, opts)
 
 	return s
+}
+
+func authorizeWorkspace(ctx context.Context, req *mcp.CallToolRequest, opts Options, requestedWS string) (string, error) {
+	var ti *auth.TokenInfo
+	if req != nil && req.Extra != nil && req.Extra.TokenInfo != nil {
+		ti = req.Extra.TokenInfo
+	}
+	if ti == nil {
+		ti = auth.TokenInfoFromContext(ctx)
+	}
+	if ti == nil {
+		return requestedWS, nil
+	}
+
+	ws := strings.TrimSpace(requestedWS)
+	var boundWS string
+	if ti.Extra != nil {
+		if v, ok := ti.Extra["workspace_id"].(string); ok {
+			boundWS = strings.TrimSpace(v)
+		}
+	}
+	if boundWS != "" {
+		if ws == "" {
+			ws = boundWS
+		} else if ws != boundWS {
+			return "", fmt.Errorf("permission denied: token is scoped to workspace %s", boundWS)
+		}
+	}
+	if opts.WorkspaceAuthorizer != nil {
+		resolved, err := opts.WorkspaceAuthorizer(ctx, ti, ws)
+		if err != nil {
+			return "", err
+		}
+		return resolved, nil
+	}
+	return ws, nil
 }
 
 func textResult(text string) *mcp.CallToolResult {
@@ -82,11 +125,16 @@ type BriefOutput struct {
 	CursorToSeq   int64  `json:"cursor_to_seq"`
 }
 
-func registerBriefTool(s *mcp.Server, store *sqlite.Store) {
+func registerBriefTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "workspace_brief",
 		Description: "Compile a compact, scoped context brief (task contract, pinned decisions, artifact versions, active leases, open gates, and unread event delta since your last cursor).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in BriefInput) (*mcp.CallToolResult, BriefOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in BriefInput) (*mcp.CallToolResult, BriefOutput, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, BriefOutput{}, err
+		}
+		in.WorkspaceID = ws
 		brief, from, to, err := store.BuildBrief(ctx, in.WorkspaceID, in.AgentID, in.TaskID, in.AdvanceCursor)
 		if err != nil {
 			return nil, BriefOutput{}, err
@@ -121,11 +169,16 @@ type TaskCreateOutput struct {
 	Tainted bool   `json:"tainted"`
 }
 
-func registerTaskCreateTool(s *mcp.Server, store *sqlite.Store) {
+func registerTaskCreateTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "task_create",
 		Description: "Create a DAG task node with a structured Handoff Contract and automatic taint propagation from referenced input artifacts.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskCreateInput) (*mcp.CallToolResult, TaskCreateOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in TaskCreateInput) (*mcp.CallToolResult, TaskCreateOutput, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, TaskCreateOutput{}, err
+		}
+		in.WorkspaceID = ws
 		env, taskID, err := store.CreateTask(ctx, sqlite.CreateTaskParams{
 			WorkspaceID: in.WorkspaceID,
 			TaskID:      in.TaskID,
@@ -169,11 +222,16 @@ type TaskClaimInput struct {
 	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
 }
 
-func registerTaskClaimTool(s *mcp.Server, store *sqlite.Store) {
+func registerTaskClaimTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "task_claim",
 		Description: "Atomically claim a queued task, acquire a task lease with a monotonic fencing token, and transition the task to running.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskClaimInput) (*mcp.CallToolResult, core.LeaseAcquiredPayload, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in TaskClaimInput) (*mcp.CallToolResult, core.LeaseAcquiredPayload, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, core.LeaseAcquiredPayload{}, err
+		}
+		in.WorkspaceID = ws
 		lease, err := store.ClaimTask(ctx, in.WorkspaceID, in.TaskID, in.AgentID, trustTierOrDefault(in.TrustTier), in.TTLMs, in.WorktreePath, in.IdempotencyKey)
 		if err != nil {
 			return nil, core.LeaseAcquiredPayload{}, err
@@ -202,7 +260,12 @@ func registerTaskCompleteTool(s *mcp.Server, store *sqlite.Store, opts Options) 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "task_complete",
 		Description: "Mark a task completed, run verification hooks if configured, release its lease, and unblock dependent tasks in the DAG.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskCompleteInput) (*mcp.CallToolResult, TaskCompleteOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in TaskCompleteInput) (*mcp.CallToolResult, TaskCompleteOutput, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, TaskCompleteOutput{}, err
+		}
+		in.WorkspaceID = ws
 		if in.TaskID == "" || in.AgentID == "" || in.Summary == "" {
 			return nil, TaskCompleteOutput{}, fmt.Errorf("task_id, agent_id, and summary are required")
 		}
@@ -251,11 +314,16 @@ type TaskFailOutput struct {
 	Retryable bool   `json:"retryable"`
 }
 
-func registerTaskFailTool(s *mcp.Server, store *sqlite.Store) {
+func registerTaskFailTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "task_fail",
 		Description: "Mark a task failed (or requeue it when retryable=true), append task.failed, and release its lease.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskFailInput) (*mcp.CallToolResult, TaskFailOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in TaskFailInput) (*mcp.CallToolResult, TaskFailOutput, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, TaskFailOutput{}, err
+		}
+		in.WorkspaceID = ws
 		if in.TaskID == "" || in.AgentID == "" || in.Summary == "" {
 			return nil, TaskFailOutput{}, fmt.Errorf("task_id, agent_id, and summary are required")
 		}
@@ -282,11 +350,16 @@ type ArtifactReadInput struct {
 	Version     int    `json:"version,omitempty" jsonschema:"Specific version number (0 or omitted for latest)"`
 }
 
-func registerArtifactReadTool(s *mcp.Server, store *sqlite.Store) {
+func registerArtifactReadTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "artifact_read",
 		Description: "Read a versioned Living Artifact (@vN or latest) along with SHA-256 hash and taint status.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ArtifactReadInput) (*mcp.CallToolResult, sqlite.ArtifactResult, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in ArtifactReadInput) (*mcp.CallToolResult, sqlite.ArtifactResult, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, sqlite.ArtifactResult{}, err
+		}
+		in.WorkspaceID = ws
 		res, err := store.ReadArtifact(ctx, in.WorkspaceID, in.ArtifactID, in.Version)
 		if err != nil {
 			return nil, sqlite.ArtifactResult{}, err
@@ -311,11 +384,16 @@ type ArtifactPatchInput struct {
 	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
 }
 
-func registerArtifactPatchTool(s *mcp.Server, store *sqlite.Store) {
+func registerArtifactPatchTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "artifact_patch",
 		Description: "Create v1 or append vN+1 of a versioned Living Artifact with optimistic concurrency (base_version), SHA-256 integrity hash, and sticky taint propagation.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ArtifactPatchInput) (*mcp.CallToolResult, sqlite.ArtifactResult, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in ArtifactPatchInput) (*mcp.CallToolResult, sqlite.ArtifactResult, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, sqlite.ArtifactResult{}, err
+		}
+		in.WorkspaceID = ws
 		res, err := store.PatchArtifact(ctx, sqlite.PatchArtifactParams{
 			WorkspaceID: in.WorkspaceID,
 			TaskID:      in.TaskID,
@@ -351,11 +429,16 @@ type LeaseAcquireInput struct {
 	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
 }
 
-func registerLeaseAcquireTool(s *mcp.Server, store *sqlite.Store) {
+func registerLeaseAcquireTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "lease_acquire",
 		Description: "Acquire a TTL-based advisory lease on a file path or resource URI, returning a monotonic fencing token.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LeaseAcquireInput) (*mcp.CallToolResult, core.LeaseAcquiredPayload, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in LeaseAcquireInput) (*mcp.CallToolResult, core.LeaseAcquiredPayload, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, core.LeaseAcquiredPayload{}, err
+		}
+		in.WorkspaceID = ws
 		lease, err := store.AcquireLease(ctx, in.WorkspaceID, in.ResourceURI, in.HolderID, in.TaskID, trustTierOrDefault(in.TrustTier), in.TTLMs, in.IdempotencyKey)
 		if err != nil {
 			return nil, core.LeaseAcquiredPayload{}, err
@@ -378,11 +461,16 @@ type LeaseReleaseOutput struct {
 	ResourceURI string `json:"resource_uri"`
 }
 
-func registerLeaseReleaseTool(s *mcp.Server, store *sqlite.Store) {
+func registerLeaseReleaseTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "lease_release",
 		Description: "Release an active advisory lease owned by the calling agent.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LeaseReleaseInput) (*mcp.CallToolResult, LeaseReleaseOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in LeaseReleaseInput) (*mcp.CallToolResult, LeaseReleaseOutput, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, LeaseReleaseOutput{}, err
+		}
+		in.WorkspaceID = ws
 		if err := store.ReleaseLease(ctx, in.WorkspaceID, in.ResourceURI, in.HolderID, in.Reason, in.IdempotencyKey); err != nil {
 			return nil, LeaseReleaseOutput{}, err
 		}
@@ -403,11 +491,16 @@ type HandoffRequestInput struct {
 	IdempotencyKey  string             `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key"`
 }
 
-func registerHandoffRequestTool(s *mcp.Server, store *sqlite.Store) {
+func registerHandoffRequestTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "handoff_request",
 		Description: "Delegate the next step of a task to another agent. Automatically enforces max_hops, max_turns, ping-pong deadlock detection, and T2 taint boundary gates.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in HandoffRequestInput) (*mcp.CallToolResult, sqlite.HandoffResult, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in HandoffRequestInput) (*mcp.CallToolResult, sqlite.HandoffResult, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, sqlite.HandoffResult{}, err
+		}
+		in.WorkspaceID = ws
 		res, err := store.RequestHandoff(ctx, sqlite.HandoffParams{
 			WorkspaceID:     in.WorkspaceID,
 			TaskID:          in.TaskID,
@@ -445,11 +538,16 @@ type GateEscalateOutput struct {
 	GateID string `json:"gate_id"`
 }
 
-func registerGateEscalateTool(s *mcp.Server, store *sqlite.Store) {
+func registerGateEscalateTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "gate_escalate",
 		Description: "Pause autonomous execution on a task and open a structured Human-on-the-Loop Gate.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in GateEscalateInput) (*mcp.CallToolResult, GateEscalateOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in GateEscalateInput) (*mcp.CallToolResult, GateEscalateOutput, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, GateEscalateOutput{}, err
+		}
+		in.WorkspaceID = ws
 		gateID, err := store.EscalateGate(ctx, sqlite.EscalateGateParams{
 			WorkspaceID:    in.WorkspaceID,
 			TaskID:         in.TaskID,
@@ -487,11 +585,16 @@ type ThreadPostOutput struct {
 	MessageID string `json:"message_id"`
 }
 
-func registerThreadPostTool(s *mcp.Server, store *sqlite.Store) {
+func registerThreadPostTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "thread_post",
 		Description: "Post a concise coordination note referencing artifacts, optionally pinning it as a durable decision.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ThreadPostInput) (*mcp.CallToolResult, ThreadPostOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in ThreadPostInput) (*mcp.CallToolResult, ThreadPostOutput, error) {
+		ws, err := authorizeWorkspace(ctx, req, opts, in.WorkspaceID)
+		if err != nil {
+			return nil, ThreadPostOutput{}, err
+		}
+		in.WorkspaceID = ws
 		msgID, err := store.PostThread(ctx, sqlite.ThreadPostParams{
 			WorkspaceID:    in.WorkspaceID,
 			ThreadID:       in.ThreadID,

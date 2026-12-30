@@ -114,16 +114,25 @@ func main() {
 			}
 
 			var store cloudStore
+			var pgStore *postgres.Store
 			var uiStore *sqlite.Store
-			var mcpHandler http.Handler
 			if databaseURL != "" {
-				pgStore, err := postgres.Open(ctx, databaseURL, "relay-cloud")
+				openedPG, err := postgres.Open(ctx, databaseURL, "relay-cloud")
 				if err != nil {
 					return err
 				}
-				defer pgStore.Close()
+				defer openedPG.Close()
+				pgStore = openedPG
 				store = pgStore
 				slog.Info("relay-cloud using PostgreSQL store")
+
+				// Postgres-backed cloud mode serves MCP tools & Mission Control UI via a synced SQLite projection mirror.
+				mirror, err := sqlite.Open(dbPath, "relay-cloud-mcp")
+				if err != nil {
+					return err
+				}
+				defer mirror.Close()
+				uiStore = mirror
 			} else {
 				sqStore, err := sqlite.Open(dbPath, "relay-cloud")
 				if err != nil {
@@ -132,39 +141,65 @@ func main() {
 				defer sqStore.Close()
 				store = sqStore
 				uiStore = sqStore
-				mcpSrv := mcpserver.New(sqStore)
-				mcpHandler = mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
-					return mcpSrv
-				}, &mcp.StreamableHTTPOptions{Stateless: true})
 				slog.Info("relay-cloud using SQLite dev fallback store", "db", dbPath)
 			}
 
-			if mcpHandler == nil {
-				// Postgres-backed cloud mode serves MCP tools & Mission Control UI via a synced SQLite projection mirror.
-				mirror, err := sqlite.Open(dbPath, "relay-cloud-mcp")
+			var authSecretBytes []byte
+			if secretSource != "" {
+				authSecretBytes = []byte(secretSource)
+			}
+			apiHandler := api.NewWithConfig(uiStore, adapters.DefaultRegistry(), api.Config{
+				AuthPassword:  uiPassword,
+				AuthSecret:    authSecretBytes,
+				Mode:          "cloud",
+				DemoWorkspace: "demo",
+				PublicURL:     publicURL,
+				AdminEmail:    adminEmail,
+				Mailer:        mailer,
+			})
+
+			mcpSrv := mcpserver.NewWithOptions(uiStore, mcpserver.Options{
+				WorkspaceAuthorizer: buildCloudWorkspaceAuthorizer(uiStore, apiHandler.AuthEnabled()),
+			})
+			mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+				return mcpSrv
+			}, &mcp.StreamableHTTPOptions{Stateless: true})
+
+			if seedDemo && uiStore != nil {
+				res, err := demo.Seed(ctx, uiStore, "demo")
 				if err != nil {
-					return err
+					slog.Warn("failed to seed demo workspace", "err", err)
+				} else {
+					slog.Info("demo workspace ready", "workspace", res.WorkspaceID, "already_seeded", res.AlreadySeeded, "events", res.EventCount)
 				}
-				defer mirror.Close()
-				uiStore = mirror
-				mcpSrv := mcpserver.New(mirror)
-				mcpHandler = mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
-					return mcpSrv
-				}, &mcp.StreamableHTTPOptions{Stateless: true})
 			}
 
-			if uiStore != nil && databaseURL != "" {
-				// Mirror Cloud Web UI, MCP, and A2A writes up to Postgres so local relayd daemons pull them within seconds.
+			if pgStore != nil && uiStore != nil {
+				pulled, pushed, recErr := reconcileStores(ctx, pgStore, pgStore.ListWorkspaces, uiStore)
+				if recErr != nil {
+					slog.Error("cloud dual-store startup reconciliation error",
+						"pulled_from_postgres", pulled,
+						"pushed_to_postgres", pushed,
+						"err", recErr,
+					)
+				} else {
+					slog.Info("cloud dual-store startup reconciliation complete",
+						"pulled_from_postgres", pulled,
+						"pushed_to_postgres", pushed,
+					)
+				}
+
+				// Mirror Cloud Web UI, MCP, and A2A writes up to Postgres synchronously with bounded retries
+				// so local relayd daemons pull them within seconds and graceful restarts never drop writes.
 				uiStore.SetAfterAppendHook(func(_ context.Context, env core.EventEnvelope) {
-					mirrorEnv := env
-					mirrorEnv.Seq = 0
-					go func() {
-						syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-						if _, err := store.Append(syncCtx, mirrorEnv); err != nil {
-							slog.Warn("mirror event to postgres failed", "event_id", env.EventID, "err", err)
-						}
-					}()
+					if err := mirrorEventWithRetry(context.Background(), pgStore, env, 3, 50*time.Millisecond); err != nil {
+						slog.Error("mirror event to postgres failed after retries",
+							"workspace", env.WorkspaceID,
+							"event_id", env.EventID,
+							"type", env.Type,
+							"err", err,
+						)
+					}
 				})
 			}
 
@@ -189,7 +224,9 @@ func main() {
 					if databaseURL != "" && uiStore != nil {
 						mirrorEnv := env
 						mirrorEnv.Seq = 0
-						_, _ = uiStore.AppendMirror(evCtx, mirrorEnv)
+						if _, err := uiStore.AppendMirror(evCtx, mirrorEnv); err != nil {
+							slog.Error("mirror hub event to sqlite failed", "workspace", env.WorkspaceID, "event_id", env.EventID, "err", err)
+						}
 					}
 					switch env.Type {
 					case core.EventGateTriggered:
@@ -251,22 +288,19 @@ func main() {
 				},
 			})
 
-			if seedDemo && uiStore != nil {
-				res, err := demo.Seed(ctx, uiStore, "demo")
-				if err != nil {
-					slog.Warn("failed to seed demo workspace", "err", err)
-				} else {
-					slog.Info("demo workspace ready", "workspace", res.WorkspaceID, "already_seeded", res.AlreadySeeded, "events", res.EventCount)
-				}
-			}
-
 			mux := http.NewServeMux()
+			var sessionResolver func(r *http.Request) (string, []core.Workspace, bool)
+			if apiHandler.AuthEnabled() {
+				sessionResolver = apiHandler.ResolveSessionWorkspaces
+			}
 			oauth := cloudmcp.NewOAuthServer(cloudmcp.OAuthConfig{
-				IssuerURL:    publicURL,
-				ResourceURL:  strings.TrimRight(publicURL, "/") + "/mcp",
-				ResourceName: "RelayMesh Cloud MCP",
-				Scopes:       []string{"mcp:tools"},
-				Store:        uiStore,
+				IssuerURL:          publicURL,
+				ResourceURL:        strings.TrimRight(publicURL, "/") + "/mcp",
+				ResourceName:       "RelayMesh Cloud MCP",
+				Scopes:             []string{"mcp:tools"},
+				Store:              uiStore,
+				ResolveSessionUser: sessionResolver,
+				LoginRedirectURL:   "/app",
 				ExtraVerifier: func(vCtx context.Context, token string) (*auth.TokenInfo, error) {
 					if uiStore == nil || !strings.HasPrefix(token, "rmtk_") {
 						return nil, auth.ErrInvalidToken
@@ -286,19 +320,7 @@ func main() {
 			})
 			oauth.Mount(mux, mcpHandler)
 			mux.Handle("/sync/ws", hub)
-			var authSecretBytes []byte
-			if secretSource != "" {
-				authSecretBytes = []byte(secretSource)
-			}
-			api.NewWithConfig(uiStore, adapters.DefaultRegistry(), api.Config{
-				AuthPassword:  uiPassword,
-				AuthSecret:    authSecretBytes,
-				Mode:          "cloud",
-				DemoWorkspace: "demo",
-				PublicURL:     publicURL,
-				AdminEmail:    adminEmail,
-				Mailer:        mailer,
-			}).Mount(mux)
+			apiHandler.Mount(mux)
 			a2a.NewGateway(uiStore, publicURL, "default").Mount(mux)
 			mux.Handle("/", webui.Handler())
 
@@ -412,6 +434,53 @@ func main() {
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+func buildCloudWorkspaceAuthorizer(uiStore *sqlite.Store, authEnabled bool) mcpserver.WorkspaceAuthorizer {
+	return func(ctx context.Context, ti *auth.TokenInfo, workspaceID string) (string, error) {
+		if ti == nil || uiStore == nil {
+			return workspaceID, nil
+		}
+		var boundWS string
+		if ti.Extra != nil {
+			if v, ok := ti.Extra["workspace_id"].(string); ok {
+				boundWS = strings.TrimSpace(v)
+			}
+		}
+		ws := strings.TrimSpace(workspaceID)
+		if boundWS != "" {
+			if ws == "" {
+				ws = boundWS
+			} else if ws != boundWS {
+				return "", fmt.Errorf("permission denied: token is scoped to workspace %s", boundWS)
+			}
+		}
+		if !authEnabled {
+			if ws == "" {
+				return "default", nil
+			}
+			return ws, nil
+		}
+		userID := strings.TrimSpace(ti.UserID)
+		if userID == "" {
+			return "", fmt.Errorf("permission denied: token is missing user identity")
+		}
+		if ws == "" {
+			defWS, err := uiStore.UserDefaultWorkspace(ctx, userID)
+			if err != nil {
+				return "", fmt.Errorf("permission denied: %w", err)
+			}
+			ws = defWS
+		}
+		ok, err := uiStore.UserCanAccessWorkspace(ctx, userID, ws)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", fmt.Errorf("permission denied: workspace %q is not accessible to user", ws)
+		}
+		return ws, nil
 	}
 }
 

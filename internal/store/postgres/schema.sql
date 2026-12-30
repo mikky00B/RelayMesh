@@ -34,20 +34,28 @@ CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events (workspace_id, task_id,
 CREATE INDEX IF NOT EXISTS idx_events_hlc ON events (workspace_id, hlc);
 
 CREATE TABLE IF NOT EXISTS tasks_view (
-  task_id         TEXT PRIMARY KEY,
-  workspace_id    TEXT NOT NULL,
-  title           TEXT NOT NULL,
-  state           TEXT NOT NULL,
-  assigned_agent  TEXT,
-  depends_on_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-  contract_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
-  hop_count       INTEGER NOT NULL DEFAULT 0,
-  turn_count      INTEGER NOT NULL DEFAULT 0,
-  cost_usd        DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-  tainted         BOOLEAN NOT NULL DEFAULT FALSE,
-  taint_sources   JSONB NOT NULL DEFAULT '[]'::jsonb,
-  branch          TEXT,
-  updated_seq     BIGINT NOT NULL
+  task_id          TEXT PRIMARY KEY,
+  workspace_id     TEXT NOT NULL,
+  title            TEXT NOT NULL,
+  state            TEXT NOT NULL,
+  assigned_agent   TEXT,
+  depends_on_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+  contract_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+  hop_count        INTEGER NOT NULL DEFAULT 0,
+  turn_count       INTEGER NOT NULL DEFAULT 0,
+  cost_usd         DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+  tainted          BOOLEAN NOT NULL DEFAULT FALSE,
+  taint_sources    JSONB NOT NULL DEFAULT '[]'::jsonb,
+  branch           TEXT,
+  wake_status      TEXT NOT NULL DEFAULT '',
+  wake_run_ref     TEXT NOT NULL DEFAULT '',
+  wake_agent       TEXT NOT NULL DEFAULT '',
+  wake_started_at  TIMESTAMPTZ,
+  wake_ended_at    TIMESTAMPTZ,
+  wake_duration_ms BIGINT NOT NULL DEFAULT 0,
+  wake_error       TEXT NOT NULL DEFAULT '',
+  wake_summary     TEXT NOT NULL DEFAULT '',
+  updated_seq      BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS artifacts_view (

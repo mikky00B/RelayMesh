@@ -321,3 +321,63 @@ func (s *Store) WorkspaceOwnerEmail(ctx context.Context, workspaceID string) (st
 	}
 	return email, err
 }
+
+// GetUserByID loads a registered user by user_id.
+func (s *Store) GetUserByID(ctx context.Context, userID string) (User, bool, error) {
+	if strings.TrimSpace(userID) == "" {
+		return User{}, false, nil
+	}
+	var u User
+	err := s.db.QueryRowContext(ctx, `
+		SELECT user_id, email, display_name, role, created_at, last_login_at
+		FROM users WHERE user_id = ?`, userID,
+	).Scan(&u.UserID, &u.Email, &u.DisplayName, &u.Role, &u.CreatedAt, &u.LastLoginAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, false, nil
+	}
+	if err != nil {
+		return User{}, false, err
+	}
+	return u, true, nil
+}
+
+// UserCanAccessWorkspace reports whether userID is permitted to access workspaceID.
+// Built-in operator/admin principals may access any workspace; member users may only access workspaces they own.
+func (s *Store) UserCanAccessWorkspace(ctx context.Context, userID, workspaceID string) (bool, error) {
+	userID = strings.TrimSpace(userID)
+	workspaceID = strings.TrimSpace(workspaceID)
+	if userID == "" || workspaceID == "" {
+		return false, nil
+	}
+	if userID == "operator" || userID == "local" {
+		return true, nil
+	}
+	if u, found, err := s.GetUserByID(ctx, userID); err != nil {
+		return false, err
+	} else if found && u.Role == "admin" {
+		return true, nil
+	}
+	return s.IsWorkspaceOwnedBy(ctx, workspaceID, userID)
+}
+
+// UserDefaultWorkspace resolves the primary workspace ID for userID.
+func (s *Store) UserDefaultWorkspace(ctx context.Context, userID string) (string, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return "", errors.New("user_id is required")
+	}
+	if userID == "operator" || userID == "local" {
+		return "default", nil
+	}
+	items, err := s.ListUserWorkspaces(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if len(items) > 0 {
+		return items[0].WorkspaceID, nil
+	}
+	if u, found, err := s.GetUserByID(ctx, userID); err == nil && found && u.Role == "admin" {
+		return "default", nil
+	}
+	return "", fmt.Errorf("no accessible workspace found for user %q", userID)
+}

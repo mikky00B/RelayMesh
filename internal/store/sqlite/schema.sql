@@ -224,14 +224,15 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
 );
 
 CREATE TABLE IF NOT EXISTS oauth_tokens (
-  token_hash  TEXT PRIMARY KEY,
-  token_kind  TEXT NOT NULL,
-  client_id   TEXT NOT NULL,
-  user_id     TEXT NOT NULL,
-  resource    TEXT NOT NULL,
-  scopes_json TEXT NOT NULL,
-  expires_at  TEXT NOT NULL,
-  created_at  TEXT NOT NULL
+  token_hash   TEXT PRIMARY KEY,
+  token_kind   TEXT NOT NULL,
+  client_id    TEXT NOT NULL,
+  user_id      TEXT NOT NULL,
+  workspace_id TEXT NOT NULL DEFAULT '',
+  resource     TEXT NOT NULL,
+  scopes_json  TEXT NOT NULL,
+  expires_at   TEXT NOT NULL,
+  created_at   TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens (client_id);

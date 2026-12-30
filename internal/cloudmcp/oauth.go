@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html/template"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,23 +32,35 @@ type OAuthStore interface {
 
 // OAuthConfig configures RelayMesh Cloud's OAuth 2.1 + PKCE + RFC 9728/8414/8707 server.
 type OAuthConfig struct {
-	IssuerURL       string // e.g. https://hub.example.com
-	ResourceURL     string // e.g. https://hub.example.com/mcp
-	ResourceName    string
-	Scopes          []string
-	TokenTTL        time.Duration
-	RefreshTokenTTL time.Duration
-	Store           OAuthStore
-	ExtraVerifier   func(ctx context.Context, token string) (*auth.TokenInfo, error)
+	IssuerURL          string // e.g. https://hub.example.com
+	ResourceURL        string // e.g. https://hub.example.com/mcp
+	ResourceName       string
+	Scopes             []string
+	TokenTTL           time.Duration
+	RefreshTokenTTL    time.Duration
+	Store              OAuthStore
+	ExtraVerifier      func(ctx context.Context, token string) (*auth.TokenInfo, error)
+	ResolveSessionUser func(r *http.Request) (userID string, workspaces []core.Workspace, ok bool)
+	LoginRedirectURL   string
 }
 
 type authCode struct {
 	Code          string
 	ClientID      string
+	UserID        string
+	WorkspaceID   string
 	RedirectURI   string
 	CodeChallenge string
 	Resource      string
 	Scopes        []string
+	ExpiresAt     time.Time
+}
+
+type consentNonce struct {
+	UserID        string
+	ClientID      string
+	RedirectURI   string
+	CodeChallenge string
 	ExpiresAt     time.Time
 }
 
@@ -60,6 +73,7 @@ type OAuthServer struct {
 	clients map[string]core.OAuthClientRecord
 	codes   map[string]authCode
 	tokens  map[string]core.OAuthTokenRecord // keyed by SHA-256 token hash
+	nonces  map[string]consentNonce
 }
 
 // NewOAuthServer constructs an OAuthServer.
@@ -80,11 +94,15 @@ func NewOAuthServer(cfg OAuthConfig) *OAuthServer {
 	if cfg.RefreshTokenTTL <= 0 {
 		cfg.RefreshTokenTTL = 90 * 24 * time.Hour
 	}
+	if cfg.LoginRedirectURL == "" {
+		cfg.LoginRedirectURL = "/app"
+	}
 	return &OAuthServer{
 		cfg:     cfg,
 		clients: make(map[string]core.OAuthClientRecord),
 		codes:   make(map[string]authCode),
 		tokens:  make(map[string]core.OAuthTokenRecord),
+		nonces:  make(map[string]consentNonce),
 	}
 }
 
@@ -153,30 +171,32 @@ func (s *OAuthServer) deleteToken(ctx context.Context, tokenHash string) {
 	}
 }
 
-func (s *OAuthServer) issueTokenPair(ctx context.Context, clientID, userID, resource string, scopes []string) (accessToken, refreshToken string, err error) {
+func (s *OAuthServer) issueTokenPair(ctx context.Context, clientID, userID, workspaceID, resource string, scopes []string) (accessToken, refreshToken string, err error) {
 	accessToken = "rmat_" + randToken(32)
 	refreshToken = "rmrt_" + randToken(32)
 	now := time.Now().UTC()
 
 	if err = s.saveToken(ctx, core.OAuthTokenRecord{
-		TokenHash: sha256Hex(accessToken),
-		Kind:      "access",
-		ClientID:  clientID,
-		UserID:    userID,
-		Resource:  resource,
-		Scopes:    scopes,
-		ExpiresAt: now.Add(s.cfg.TokenTTL),
+		TokenHash:   sha256Hex(accessToken),
+		Kind:        "access",
+		ClientID:    clientID,
+		UserID:      userID,
+		WorkspaceID: workspaceID,
+		Resource:    resource,
+		Scopes:      scopes,
+		ExpiresAt:   now.Add(s.cfg.TokenTTL),
 	}); err != nil {
 		return "", "", err
 	}
 	if err = s.saveToken(ctx, core.OAuthTokenRecord{
-		TokenHash: sha256Hex(refreshToken),
-		Kind:      "refresh",
-		ClientID:  clientID,
-		UserID:    userID,
-		Resource:  resource,
-		Scopes:    scopes,
-		ExpiresAt: now.Add(s.cfg.RefreshTokenTTL),
+		TokenHash:   sha256Hex(refreshToken),
+		Kind:        "refresh",
+		ClientID:    clientID,
+		UserID:      userID,
+		WorkspaceID: workspaceID,
+		Resource:    resource,
+		Scopes:      scopes,
+		ExpiresAt:   now.Add(s.cfg.RefreshTokenTTL),
 	}); err != nil {
 		return "", "", err
 	}
@@ -249,67 +269,406 @@ func (s *OAuthServer) RegisterHandler() http.HandlerFunc {
 	}
 }
 
+type consentViewData struct {
+	ClientName          string
+	ClientID            string
+	RedirectURI         string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	State               string
+	Resource            string
+	ScopeStr            string
+	Scopes              []string
+	Workspaces          []core.Workspace
+	CSRFToken           string
+}
+
+var oauthConsentTmpl = template.Must(template.New("oauth_consent").Parse(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Authorize MCP Client — RelayMesh</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.25rem;
+      background: #09090b;
+      color: #f4f4f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: #111114;
+      border: 1px solid #27272a;
+      border-radius: 16px;
+      padding: 1.5rem;
+      box-shadow: 0 24px 64px rgba(0,0,0,0.55);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      color: #a1a1aa;
+      margin-bottom: 1rem;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 999px; background: #10b981; }
+    h1 { margin: 0 0 0.375rem; font-size: 1.125rem; font-weight: 600; color: #fafafa; }
+    .sub { margin: 0 0 1.25rem; font-size: 0.8125rem; color: #a1a1aa; }
+    .client { color: #34d399; font-weight: 600; }
+    .meta {
+      background: #09090b;
+      border: 1px solid #27272a;
+      border-radius: 10px;
+      padding: 0.75rem 0.875rem;
+      margin-bottom: 1rem;
+      font-size: 0.75rem;
+    }
+    .meta-row { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.25rem 0; }
+    .meta-label { color: #71717a; }
+    .meta-val { color: #e4e4e7; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; text-align: right; }
+    .scopes { display: flex; flex-wrap: wrap; gap: 0.375rem; margin-top: 0.375rem; }
+    .scope-pill {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      border: 1px solid rgba(16,185,129,0.35);
+      background: rgba(16,185,129,0.12);
+      color: #6ee7b7;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.6875rem;
+    }
+    .field { display: flex; flex-direction: column; gap: 0.375rem; margin-bottom: 1.25rem; }
+    label { font-size: 0.75rem; font-weight: 500; color: #d4d4d8; }
+    select {
+      width: 100%;
+      min-height: 44px;
+      padding: 0.625rem 0.75rem;
+      border-radius: 10px;
+      border: 1px solid #3f3f46;
+      background: #09090b;
+      color: #fafafa;
+      font: inherit;
+      font-size: max(0.875rem, 14px);
+    }
+    select:focus-visible, button:focus-visible {
+      outline: 2px solid #10b981;
+      outline-offset: 2px;
+    }
+    .hint { font-size: 0.6875rem; color: #71717a; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 0.625rem; }
+    button {
+      min-height: 44px;
+      border-radius: 10px;
+      font: inherit;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-deny {
+      background: #18181b;
+      border: 1px solid #3f3f46;
+      color: #d4d4d8;
+    }
+    .btn-approve {
+      background: #10b981;
+      border: 1px solid #10b981;
+      color: #09090b;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand"><span class="dot" aria-hidden="true"></span><span>RelayMesh OAuth 2.1 Consent</span></div>
+    <h1 id="consent-title">Authorize <span class="client">{{.ClientName}}</span></h1>
+    <p class="sub">This MCP client is requesting permission to invoke RelayMesh blackboard tools on your behalf.</p>
+
+    <div class="meta">
+      <div class="meta-row"><span class="meta-label">Client ID</span><span class="meta-val">{{.ClientID}}</span></div>
+      <div class="meta-row"><span class="meta-label">MCP Resource</span><span class="meta-val">{{.Resource}}</span></div>
+      <div class="meta-row">
+        <span class="meta-label">Requested Scopes</span>
+        <div class="scopes">{{range .Scopes}}<span class="scope-pill">{{.}}</span>{{end}}</div>
+      </div>
+    </div>
+
+    <form method="POST" action="/oauth/authorize" aria-labelledby="consent-title">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="client_id" value="{{.ClientID}}">
+      <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
+      <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
+      <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
+      <input type="hidden" name="state" value="{{.State}}">
+      <input type="hidden" name="resource" value="{{.Resource}}">
+      <input type="hidden" name="scope" value="{{.ScopeStr}}">
+
+      <div class="field">
+        <label for="workspace_id">Workspace Scope</label>
+        <select id="workspace_id" name="workspace_id" aria-describedby="ws-hint">
+          {{range .Workspaces}}
+          <option value="{{.WorkspaceID}}">{{if eq .Name .WorkspaceID}}{{.WorkspaceID}}{{else}}{{.Name}} ({{.WorkspaceID}}){{end}}</option>
+          {{end}}
+          <option value="">All my workspaces</option>
+        </select>
+        <span id="ws-hint" class="hint">Bind this token strictly to one workspace, or grant access across all workspaces you own.</span>
+      </div>
+
+      <div class="actions">
+        <button type="submit" name="decision" value="deny" class="btn-deny">Deny</button>
+        <button type="submit" name="decision" value="approve" class="btn-approve">Approve Access</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>`))
+
+func (s *OAuthServer) mintConsentNonce(n consentNonce) string {
+	tok := "rmcsrf_" + randToken(24)
+	now := time.Now()
+	s.mu.Lock()
+	for k, v := range s.nonces {
+		if now.After(v.ExpiresAt) {
+			delete(s.nonces, k)
+		}
+	}
+	s.nonces[tok] = n
+	s.mu.Unlock()
+	return tok
+}
+
+func (s *OAuthServer) consumeConsentNonce(tok, userID, clientID, redirectURI, challenge string) bool {
+	if tok == "" {
+		return false
+	}
+	s.mu.Lock()
+	n, ok := s.nonces[tok]
+	if ok {
+		delete(s.nonces, tok)
+	}
+	s.mu.Unlock()
+	if !ok || time.Now().After(n.ExpiresAt) {
+		return false
+	}
+	return n.UserID == userID && n.ClientID == clientID && n.RedirectURI == redirectURI && n.CodeChallenge == challenge
+}
+
+func (s *OAuthServer) loginRedirectLocation(r *http.Request) string {
+	base := s.cfg.LoginRedirectURL
+	if base == "" {
+		base = "/app"
+	}
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	return base + sep + "next=" + url.QueryEscape(r.URL.RequestURI())
+}
+
 // AuthorizeHandler issues an authorization code after validating client, redirect_uri, PKCE S256, and resource indicator (RFC 8707).
+// When ResolveSessionUser is configured, unauthenticated users are redirected to login and authenticated users see an interactive consent screen.
 func (s *OAuthServer) AuthorizeHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		clientID := q.Get("client_id")
-		redirectURI := q.Get("redirect_uri")
-		challenge := q.Get("code_challenge")
-		method := q.Get("code_challenge_method")
-		state := q.Get("state")
-		resource := q.Get("resource")
-		scopeStr := q.Get("scope")
+		switch r.Method {
+		case http.MethodGet, "":
+			s.handleAuthorizeGet(w, r)
+		case http.MethodPost:
+			s.handleAuthorizePost(w, r)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}
+}
 
-		if method != "S256" || challenge == "" {
-			http.Error(w, "PKCE S256 code_challenge is required", http.StatusBadRequest)
-			return
-		}
-		if resource != "" && resource != s.cfg.ResourceURL {
-			http.Error(w, "invalid resource indicator", http.StatusBadRequest)
-			return
-		}
-		if resource == "" {
-			resource = s.cfg.ResourceURL
-		}
+func (s *OAuthServer) validateAuthorizeParams(ctx context.Context, clientID, redirectURI, challenge, method, resource, scopeStr string) (core.OAuthClientRecord, string, []string, int, string) {
+	if method != "S256" || challenge == "" {
+		return core.OAuthClientRecord{}, "", nil, http.StatusBadRequest, "PKCE S256 code_challenge is required"
+	}
+	if resource != "" && resource != s.cfg.ResourceURL {
+		return core.OAuthClientRecord{}, "", nil, http.StatusBadRequest, "invalid resource indicator"
+	}
+	if resource == "" {
+		resource = s.cfg.ResourceURL
+	}
+	c, ok := s.lookupClient(ctx, clientID)
+	if !ok || !contains(c.RedirectURIs, redirectURI) {
+		return core.OAuthClientRecord{}, "", nil, http.StatusBadRequest, "unknown client_id or redirect_uri"
+	}
+	scopes := s.cfg.Scopes
+	if strings.TrimSpace(scopeStr) != "" {
+		scopes = strings.Fields(scopeStr)
+	}
+	return c, resource, scopes, 0, ""
+}
 
-		c, ok := s.lookupClient(r.Context(), clientID)
-		if !ok || !contains(c.RedirectURIs, redirectURI) {
-			http.Error(w, "unknown client_id or redirect_uri", http.StatusBadRequest)
-			return
-		}
+func (s *OAuthServer) issueCodeAndRedirect(w http.ResponseWriter, r *http.Request, clientID, userID, workspaceID, redirectURI, challenge, resource, state string, scopes []string) {
+	code := "rmcode_" + randToken(24)
+	s.mu.Lock()
+	s.codes[code] = authCode{
+		Code:          code,
+		ClientID:      clientID,
+		UserID:        userID,
+		WorkspaceID:   workspaceID,
+		RedirectURI:   redirectURI,
+		CodeChallenge: challenge,
+		Resource:      resource,
+		Scopes:        scopes,
+		ExpiresAt:     time.Now().Add(5 * time.Minute),
+	}
+	s.mu.Unlock()
 
-		scopes := s.cfg.Scopes
-		if strings.TrimSpace(scopeStr) != "" {
-			scopes = strings.Fields(scopeStr)
-		}
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
+		return
+	}
+	rq := u.Query()
+	rq.Set("code", code)
+	if state != "" {
+		rq.Set("state", state)
+	}
+	u.RawQuery = rq.Encode()
+	http.Redirect(w, r, u.String(), http.StatusFound)
+}
 
-		code := "rmcode_" + randToken(24)
-		s.mu.Lock()
-		s.codes[code] = authCode{
-			Code:          code,
-			ClientID:      clientID,
-			RedirectURI:   redirectURI,
-			CodeChallenge: challenge,
-			Resource:      resource,
-			Scopes:        scopes,
-			ExpiresAt:     time.Now().Add(5 * time.Minute),
-		}
-		s.mu.Unlock()
+func (s *OAuthServer) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	clientID := q.Get("client_id")
+	redirectURI := q.Get("redirect_uri")
+	challenge := q.Get("code_challenge")
+	method := q.Get("code_challenge_method")
+	state := q.Get("state")
+	resource := q.Get("resource")
+	scopeStr := q.Get("scope")
 
+	c, resolvedResource, scopes, errStatus, errMsg := s.validateAuthorizeParams(
+		r.Context(), clientID, redirectURI, challenge, method, resource, scopeStr,
+	)
+	if errStatus != 0 {
+		http.Error(w, errMsg, errStatus)
+		return
+	}
+
+	// Dev / unit-test mode when session resolution is not configured: preserve auto-approve behavior.
+	if s.cfg.ResolveSessionUser == nil {
+		s.issueCodeAndRedirect(w, r, clientID, clientID, "", redirectURI, challenge, resolvedResource, state, scopes)
+		return
+	}
+
+	userID, workspaces, authed := s.cfg.ResolveSessionUser(r)
+	if !authed || strings.TrimSpace(userID) == "" {
+		http.Redirect(w, r, s.loginRedirectLocation(r), http.StatusFound)
+		return
+	}
+
+	displayClient := strings.TrimSpace(c.ClientName)
+	if displayClient == "" {
+		displayClient = c.ClientID
+	}
+	csrf := s.mintConsentNonce(consentNonce{
+		UserID:        userID,
+		ClientID:      clientID,
+		RedirectURI:   redirectURI,
+		CodeChallenge: challenge,
+		ExpiresAt:     time.Now().Add(10 * time.Minute),
+	})
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+	_ = oauthConsentTmpl.Execute(w, consentViewData{
+		ClientName:          displayClient,
+		ClientID:            clientID,
+		RedirectURI:         redirectURI,
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: method,
+		State:               state,
+		Resource:            resolvedResource,
+		ScopeStr:            strings.Join(scopes, " "),
+		Scopes:              scopes,
+		Workspaces:          workspaces,
+		CSRFToken:           csrf,
+	})
+}
+
+func (s *OAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.ResolveSessionUser == nil {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form body", http.StatusBadRequest)
+		return
+	}
+	clientID := r.FormValue("client_id")
+	redirectURI := r.FormValue("redirect_uri")
+	challenge := r.FormValue("code_challenge")
+	method := r.FormValue("code_challenge_method")
+	state := r.FormValue("state")
+	resource := r.FormValue("resource")
+	scopeStr := r.FormValue("scope")
+	csrfToken := r.FormValue("csrf_token")
+	decision := r.FormValue("decision")
+	selectedWS := strings.TrimSpace(r.FormValue("workspace_id"))
+
+	_, resolvedResource, scopes, errStatus, errMsg := s.validateAuthorizeParams(
+		r.Context(), clientID, redirectURI, challenge, method, resource, scopeStr,
+	)
+	if errStatus != 0 {
+		http.Error(w, errMsg, errStatus)
+		return
+	}
+
+	userID, workspaces, authed := s.cfg.ResolveSessionUser(r)
+	if !authed || strings.TrimSpace(userID) == "" {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if !s.consumeConsentNonce(csrfToken, userID, clientID, redirectURI, challenge) {
+		http.Error(w, "invalid or expired consent token", http.StatusForbidden)
+		return
+	}
+
+	if decision == "deny" {
 		u, err := url.Parse(redirectURI)
 		if err != nil {
 			http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
 			return
 		}
 		rq := u.Query()
-		rq.Set("code", code)
+		rq.Set("error", "access_denied")
 		if state != "" {
 			rq.Set("state", state)
 		}
 		u.RawQuery = rq.Encode()
 		http.Redirect(w, r, u.String(), http.StatusFound)
+		return
 	}
+
+	if selectedWS != "" {
+		allowed := false
+		for _, ws := range workspaces {
+			if ws.WorkspaceID == selectedWS {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			http.Error(w, "workspace access denied", http.StatusForbidden)
+			return
+		}
+	}
+
+	s.issueCodeAndRedirect(w, r, clientID, userID, selectedWS, redirectURI, challenge, resolvedResource, state, scopes)
 }
 
 // TokenHandler exchanges a PKCE-verified authorization code or refresh token for audience-bound tokens.
@@ -370,21 +729,29 @@ func (s *OAuthServer) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	accessTok, refreshTok, err := s.issueTokenPair(r.Context(), clientID, clientID, ac.Resource, ac.Scopes)
+	userID := ac.UserID
+	if userID == "" {
+		userID = clientID
+	}
+	accessTok, refreshTok, err := s.issueTokenPair(r.Context(), clientID, userID, ac.WorkspaceID, ac.Resource, ac.Scopes)
 	if err != nil {
 		http.Error(w, "failed to persist oauth tokens", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"access_token":  accessTok,
 		"refresh_token": refreshTok,
 		"token_type":    "Bearer",
 		"expires_in":    int(s.cfg.TokenTTL.Seconds()),
 		"scope":         strings.Join(ac.Scopes, " "),
 		"resource":      ac.Resource,
-	})
+	}
+	if ac.WorkspaceID != "" {
+		resp["workspace_id"] = ac.WorkspaceID
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *OAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
@@ -412,21 +779,25 @@ func (s *OAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Req
 
 	// Rotate refresh token.
 	s.deleteToken(r.Context(), hash)
-	accessTok, refreshTok, err := s.issueTokenPair(r.Context(), rec.ClientID, rec.UserID, rec.Resource, rec.Scopes)
+	accessTok, refreshTok, err := s.issueTokenPair(r.Context(), rec.ClientID, rec.UserID, rec.WorkspaceID, rec.Resource, rec.Scopes)
 	if err != nil {
 		http.Error(w, "failed to persist oauth tokens", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"access_token":  accessTok,
 		"refresh_token": refreshTok,
 		"token_type":    "Bearer",
 		"expires_in":    int(s.cfg.TokenTTL.Seconds()),
 		"scope":         strings.Join(rec.Scopes, " "),
 		"resource":      rec.Resource,
-	})
+	}
+	if rec.WorkspaceID != "" {
+		resp["workspace_id"] = rec.WorkspaceID
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // Middleware protects the MCP endpoint with RFC 9728 WWW-Authenticate bearer checks.
@@ -434,11 +805,15 @@ func (s *OAuthServer) Middleware() func(http.Handler) http.Handler {
 	verifier := func(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
 		it, ok := s.lookupToken(ctx, sha256Hex(token))
 		if ok && it.Kind == "access" && time.Now().UTC().Before(it.ExpiresAt) && oauthex.MatchesResource([]string{it.Resource}, s.cfg.ResourceURL) {
+			extra := map[string]any{"resource": it.Resource}
+			if it.WorkspaceID != "" {
+				extra["workspace_id"] = it.WorkspaceID
+			}
 			return &auth.TokenInfo{
 				Scopes:     it.Scopes,
 				Expiration: it.ExpiresAt,
 				UserID:     it.UserID,
-				Extra:      map[string]any{"resource": it.Resource},
+				Extra:      extra,
 			}, nil
 		}
 		if s.cfg.ExtraVerifier != nil {
