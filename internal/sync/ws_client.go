@@ -63,7 +63,11 @@ func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
 		opts.HTTPHeader = http.Header{"Authorization": []string{"RelayDevice " + tok}}
 	}
 	conn, _, err := websocket.Dial(ctx, url, opts)
-	return conn, err
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(maxWSReadLimit)
+	return conn, nil
 }
 
 // SyncOnce opens a connection, pushes unsent local events, pulls new remote events,

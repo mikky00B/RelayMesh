@@ -163,3 +163,69 @@ func TestOutboundWebSocketHLCSyncEndToEnd(t *testing.T) {
 		t.Fatalf("expected idempotent second sync (0,0), got pushed=%d pulled=%d err=%v", pushed2, pulled2, err)
 	}
 }
+
+func TestOutboundWebSocketLargeFrameSync(t *testing.T) {
+	ctx := context.Background()
+	localStore, err := sqlite.Open(filepath.Join(t.TempDir(), "local.db"), "relayd-local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localStore.Close()
+
+	cloudStore, err := sqlite.Open(filepath.Join(t.TempDir(), "cloud.db"), "relay-cloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cloudStore.Close()
+
+	hub := NewHub(cloudStore, HubConfig{AllowUnverified: true})
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	// Payloads well above coder/websocket's default 32 KiB read limit.
+	largeLocalGoal := strings.Repeat("L", 128<<10)
+	largeCloudGoal := strings.Repeat("C", 128<<10)
+
+	if _, _, err := localStore.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID:    "default",
+		TaskID:         "t_large_local",
+		Title:          "Large local task",
+		Contract:       core.HandoffContract{Goal: largeLocalGoal},
+		Actor:          core.Actor{Kind: core.ActorAgent, ID: "codex", TrustTier: core.TrustT1Sandboxed},
+		IdempotencyKey: "large-local-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cloudStore.CreateTask(ctx, sqlite.CreateTaskParams{
+		WorkspaceID:    "default",
+		TaskID:         "t_large_cloud",
+		Title:          "Large cloud task",
+		Contract:       core.HandoffContract{Goal: largeCloudGoal},
+		Actor:          core.Actor{Kind: core.ActorAgent, ID: "chatgpt-web", TrustTier: core.TrustT0Untrusted},
+		IdempotencyKey: "large-cloud-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewClient(localStore, ClientConfig{
+		CloudWSURL:  srv.URL,
+		PeerID:      "cloud-hub",
+		WorkspaceID: "default",
+	})
+
+	pushed, pulled, err := client.SyncOnce(ctx)
+	if err != nil {
+		t.Fatalf("large frame sync failed: %v", err)
+	}
+	if pushed != 1 || pulled != 2 {
+		t.Fatalf("unexpected sync counts: pushed=%d pulled=%d", pushed, pulled)
+	}
+	gotCloud, err := cloudStore.GetTask(ctx, "default", "t_large_local")
+	if err != nil || gotCloud.Contract.Goal != largeLocalGoal {
+		t.Fatalf("cloud large task mismatch: err=%v len=%d", err, len(gotCloud.Contract.Goal))
+	}
+	gotLocal, err := localStore.GetTask(ctx, "default", "t_large_cloud")
+	if err != nil || gotLocal.Contract.Goal != largeCloudGoal {
+		t.Fatalf("local large task mismatch: err=%v len=%d", err, len(gotLocal.Contract.Goal))
+	}
+}

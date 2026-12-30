@@ -14,6 +14,10 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/core"
 )
 
+// maxWSReadLimit raises the coder/websocket default 32 KiB frame limit so batched
+// event syncs and large artifact/thread payloads never trigger StatusMessageTooBig (1009).
+const maxWSReadLimit = 16 << 20 // 16 MiB
+
 // HubConfig configures the cloud-side WebSocket HLC sync hub.
 type HubConfig struct {
 	LookupDeviceKey  func(deviceID string) (ed25519.PublicKey, bool)
@@ -62,6 +66,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.Error("sync ws accept failed", "err", err)
 		return
 	}
+	conn.SetReadLimit(maxWSReadLimit)
 	defer conn.Close(websocket.StatusNormalClosure, "bye")
 
 	slog.Info("sync device connected", "device_id", deviceID)
