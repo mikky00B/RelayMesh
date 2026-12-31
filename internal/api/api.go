@@ -30,6 +30,7 @@ type Handler struct {
 type WorkspaceItem struct {
 	WorkspaceID string `json:"workspace_id"`
 	Name        string `json:"name"`
+	Role        string `json:"role,omitempty"`
 	ReadOnly    bool   `json:"readonly,omitempty"`
 	CreatedAt   string `json:"created_at,omitempty"`
 }
@@ -99,6 +100,11 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/decisions", h.handleListDecisions)
 	mux.HandleFunc("POST /api/v1/decisions", h.handlePinDecision)
 	mux.HandleFunc("DELETE /api/v1/decisions/{decision_id}", h.handleUnpinDecision)
+	mux.HandleFunc("GET /api/v1/digest", h.handleDigest)
+	mux.HandleFunc("GET /api/v1/members", h.handleListMembers)
+	mux.HandleFunc("POST /api/v1/members/invite", h.handleInviteMember)
+	mux.HandleFunc("DELETE /api/v1/members/{target_id}", h.handleRemoveMember)
+	mux.HandleFunc("GET /api/v1/audit", h.handleAuditLog)
 	mux.HandleFunc("POST /api/v1/gates/{gate_id}/resolve", h.handleResolveGate)
 	mux.HandleFunc("GET /api/v1/stream", h.handleStream)
 }
@@ -329,6 +335,8 @@ func (h *Handler) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 				items = append(items, WorkspaceItem{
 					WorkspaceID: rec.WorkspaceID,
 					Name:        rec.Name,
+					Role:        rec.Role,
+					ReadOnly:    rec.Role == "viewer",
 					CreatedAt:   rec.CreatedAt,
 				})
 			}
@@ -492,6 +500,7 @@ func (h *Handler) handleUpsertAgent(w http.ResponseWriter, r *http.Request) {
 		Capabilities []string `json:"capabilities"`
 		Command      string   `json:"command"`
 		WebhookURL   string   `json:"webhook_url"`
+		IsManager    bool     `json:"is_manager"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -525,6 +534,7 @@ func (h *Handler) handleUpsertAgent(w http.ResponseWriter, r *http.Request) {
 		Capabilities: req.Capabilities,
 		Command:      req.Command,
 		WebhookURL:   req.WebhookURL,
+		IsManager:    req.IsManager,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -592,18 +602,22 @@ func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	h.store.RecordAudit(r.Context(), req.WorkspaceID, p.UserID, p.Email, "token.created", rec.TokenID, rec.Name)
 	writeJSON(w, http.StatusCreated, map[string]any{"token": fullToken, "record": rec})
 }
 
 func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	ws := wsParam(r)
-	if _, ok := h.allowWriteWorkspace(w, r, ws); !ok {
+	p, ok := h.allowWriteWorkspace(w, r, ws)
+	if !ok {
 		return
 	}
-	if err := h.store.DeleteWorkspaceToken(r.Context(), ws, r.PathValue("token_id")); err != nil {
+	tokenID := r.PathValue("token_id")
+	if err := h.store.DeleteWorkspaceToken(r.Context(), ws, tokenID); err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
+	h.store.RecordAudit(r.Context(), ws, p.UserID, p.Email, "token.revoked", tokenID, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -721,14 +735,16 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var req struct {
-		WorkspaceID    string   `json:"workspace_id"`
-		Title          string   `json:"title"`
-		Goal           string   `json:"goal"`
-		PreferredAgent string   `json:"preferred_agent"`
-		DependsOn      []string `json:"depends_on"`
-		MaxCostUSD     float64  `json:"max_cost_usd"`
-		AuthorID       string   `json:"author_id"`
-		TrustTier      string   `json:"trust_tier"`
+		WorkspaceID          string   `json:"workspace_id"`
+		Title                string   `json:"title"`
+		Goal                 string   `json:"goal"`
+		PreferredAgent       string   `json:"preferred_agent"`
+		RequiredCapabilities []string `json:"required_capabilities"`
+		Lane                 string   `json:"lane"`
+		DependsOn            []string `json:"depends_on"`
+		MaxCostUSD           float64  `json:"max_cost_usd"`
+		AuthorID             string   `json:"author_id"`
+		TrustTier            string   `json:"trust_tier"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -765,10 +781,12 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID: req.WorkspaceID,
 		Title:       req.Title,
 		Contract: core.HandoffContract{
-			Goal:           req.Goal,
-			PreferredAgent: req.PreferredAgent,
-			DependsOn:      req.DependsOn,
-			Budget:         core.Budget{MaxCostUSD: req.MaxCostUSD},
+			Goal:                 req.Goal,
+			PreferredAgent:       req.PreferredAgent,
+			RequiredCapabilities: req.RequiredCapabilities,
+			Lane:                 strings.TrimSpace(req.Lane),
+			DependsOn:            req.DependsOn,
+			Budget:               core.Budget{MaxCostUSD: req.MaxCostUSD},
 		},
 		Actor: core.Actor{Kind: core.ActorHuman, ID: author, TrustTier: tier},
 	})
@@ -852,6 +870,7 @@ func (h *Handler) handlePostTaskMessage(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		WorkspaceID   string `json:"workspace_id"`
 		Body          string `json:"body"`
+		Lane          string `json:"lane"`
 		AuthorID      string `json:"author_id"`
 		PinDecision   bool   `json:"pin_decision"`
 		DecisionScope string `json:"decision_scope"`
@@ -897,6 +916,7 @@ func (h *Handler) handlePostTaskMessage(w http.ResponseWriter, r *http.Request) 
 		AuthorID:      author,
 		TrustTier:     core.TrustT1Sandboxed,
 		Body:          body,
+		Lane:          strings.TrimSpace(req.Lane),
 		PinDecision:   req.PinDecision,
 		DecisionScope: scope,
 		Rationale:     strings.TrimSpace(req.Rationale),
@@ -992,6 +1012,105 @@ func (h *Handler) handleUnpinDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) handleDigest(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
+		return
+	}
+	digest, err := h.store.BuildDigest(r.Context(), ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, digest)
+}
+
+func (h *Handler) handleListMembers(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
+		return
+	}
+	members, invites, err := h.store.ListWorkspaceMembers(r.Context(), ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id": ws,
+		"members":      members,
+		"invites":      invites,
+	})
+}
+
+func (h *Handler) handleInviteMember(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		Email       string `json:"email"`
+		Role        string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowManageWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	actor := p.Email
+	if actor == "" {
+		actor = p.UserID
+	}
+	inv, member, err := h.store.InviteWorkspaceMember(r.Context(), req.WorkspaceID, req.Email, req.Role, actor)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	h.store.RecordAudit(r.Context(), req.WorkspaceID, p.UserID, p.Email, "member.invited", inv.Email, "role="+inv.Role)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok":     true,
+		"invite": inv,
+		"member": member,
+	})
+}
+
+func (h *Handler) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	p, ok := h.allowManageWorkspace(w, r, ws)
+	if !ok {
+		return
+	}
+	targetID := strings.TrimSpace(r.PathValue("target_id"))
+	if targetID == "" {
+		writeErr(w, http.StatusBadRequest, "target_id is required")
+		return
+	}
+	if err := h.store.RemoveWorkspaceMemberOrInvite(r.Context(), ws, targetID); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	h.store.RecordAudit(r.Context(), ws, p.UserID, p.Email, "member.removed", targetID, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) handleAuditLog(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
+		return
+	}
+	entries, err := h.store.ListAuditLog(r.Context(), ws, 50)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id": ws,
+		"entries":      entries,
+	})
 }
 
 func (h *Handler) handleCompleteTask(w http.ResponseWriter, r *http.Request) {
@@ -1153,6 +1272,7 @@ func (h *Handler) handleReassignTask(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.OnNudge != nil {
 		h.cfg.OnNudge(req.WorkspaceID, taskID)
 	}
+	h.store.RecordAudit(r.Context(), req.WorkspaceID, p.UserID, p.Email, "task.reassigned", taskID, "agent="+strings.ToLower(strings.TrimSpace(req.AgentID)))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"event_id": env.EventID,
@@ -1205,6 +1325,7 @@ func (h *Handler) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.OnNudge != nil {
 		h.cfg.OnNudge(req.WorkspaceID, taskID)
 	}
+	h.store.RecordAudit(r.Context(), req.WorkspaceID, p.UserID, p.Email, "task.cancelled", taskID, req.Reason)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"event_id": env.EventID,
@@ -1333,6 +1454,7 @@ func (h *Handler) handleResolveGate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	h.store.RecordAudit(r.Context(), req.WorkspaceID, p.UserID, p.Email, "gate.resolved", r.PathValue("gate_id"), req.Decision)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "gate_id": r.PathValue("gate_id"), "decision": req.Decision})
 }
 

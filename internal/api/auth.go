@@ -334,7 +334,7 @@ func (h *Handler) allowReadWorkspace(w http.ResponseWriter, r *http.Request, ws 
 	if p.Role == "admin" {
 		return p, true
 	}
-	owned, err := h.store.IsWorkspaceOwnedBy(r.Context(), ws, p.UserID)
+	owned, err := h.store.UserCanAccessWorkspace(r.Context(), p.UserID, ws)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return sessionPrincipal{}, false
@@ -365,13 +365,48 @@ func (h *Handler) allowWriteWorkspace(w http.ResponseWriter, r *http.Request, ws
 		writeErr(w, http.StatusForbidden, "demo workspace is read-only")
 		return sessionPrincipal{}, false
 	}
-	owned, err := h.store.IsWorkspaceOwnedBy(r.Context(), ws, p.UserID)
+	role, hasAccess, err := h.store.GetWorkspaceRole(r.Context(), ws, p.UserID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return sessionPrincipal{}, false
 	}
-	if !owned {
+	if !hasAccess {
 		writeErr(w, http.StatusForbidden, "workspace access denied")
+		return sessionPrincipal{}, false
+	}
+	if role == "viewer" {
+		writeErr(w, http.StatusForbidden, "viewer role is read-only in this workspace")
+		return sessionPrincipal{}, false
+	}
+	return p, true
+}
+
+func (h *Handler) allowManageWorkspace(w http.ResponseWriter, r *http.Request, ws string) (sessionPrincipal, bool) {
+	if ws == "" {
+		ws = "default"
+	}
+	if !h.authEnabled() {
+		return sessionPrincipal{UserID: "local", User: "local", Role: "admin"}, true
+	}
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return sessionPrincipal{}, false
+	}
+	if p.Role == "admin" {
+		return p, true
+	}
+	if ws == h.cfg.DemoWorkspace {
+		writeErr(w, http.StatusForbidden, "demo workspace cannot be managed")
+		return sessionPrincipal{}, false
+	}
+	role, hasAccess, err := h.store.GetWorkspaceRole(r.Context(), ws, p.UserID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return sessionPrincipal{}, false
+	}
+	if !hasAccess || (role != "owner" && role != "admin") {
+		writeErr(w, http.StatusForbidden, "owner or admin role required to manage team members")
 		return sessionPrincipal{}, false
 	}
 	return p, true

@@ -22,11 +22,12 @@ type User struct {
 	LastLoginAt string `json:"last_login_at"`
 }
 
-// WorkspaceRecord represents an owned isolated workspace.
+// WorkspaceRecord represents an owned or shared isolated workspace.
 type WorkspaceRecord struct {
 	WorkspaceID string `json:"workspace_id"`
 	OwnerUserID string `json:"owner_user_id"`
 	Name        string `json:"name"`
+	Role        string `json:"role,omitempty"`
 	CreatedAt   string `json:"created_at"`
 }
 
@@ -237,6 +238,32 @@ func (s *Store) UpsertUserAndEnsureWorkspace(ctx context.Context, email, adminEm
 		return User{}, WorkspaceRecord{}, err
 	}
 
+	// Auto-accept any pending workspace invites addressed to this email.
+	invRows, iErr := tx.QueryContext(ctx, `
+		SELECT invite_id, workspace_id, role, invited_by
+		FROM workspace_invites
+		WHERE email = ? AND accepted_at = ''`, u.Email)
+	if iErr == nil {
+		type pendingInv struct{ id, ws, role, by string }
+		var pend []pendingInv
+		for invRows.Next() {
+			var p pendingInv
+			if invRows.Scan(&p.id, &p.ws, &p.role, &p.by) == nil {
+				pend = append(pend, p)
+			}
+		}
+		invRows.Close()
+		for _, p := range pend {
+			_, _ = tx.ExecContext(ctx, `
+				INSERT INTO workspace_members (workspace_id, user_id, email, role, invited_by, created_at)
+				VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT(workspace_id, user_id) DO NOTHING`,
+				p.ws, u.UserID, u.Email, p.role, p.by, nowStr,
+			)
+			_, _ = tx.ExecContext(ctx, `UPDATE workspace_invites SET accepted_at = ? WHERE invite_id = ?`, nowStr, p.id)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return User{}, WorkspaceRecord{}, err
 	}
@@ -269,13 +296,18 @@ func (s *Store) CreateUserWorkspace(ctx context.Context, ownerUserID, name strin
 	return ws, nil
 }
 
-// ListUserWorkspaces returns all workspaces owned by ownerUserID ordered by creation time.
+// ListUserWorkspaces returns all workspaces owned by or shared with ownerUserID ordered by creation time.
 func (s *Store) ListUserWorkspaces(ctx context.Context, ownerUserID string) ([]WorkspaceRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT workspace_id, owner_user_id, name, created_at
+		SELECT workspace_id, owner_user_id, name, 'owner' AS role, created_at
 		FROM user_workspaces
 		WHERE owner_user_id = ?
-		ORDER BY created_at ASC, rowid ASC`, ownerUserID)
+		UNION ALL
+		SELECT w.workspace_id, w.owner_user_id, w.name, m.role, w.created_at
+		FROM workspace_members m
+		JOIN user_workspaces w ON w.workspace_id = m.workspace_id
+		WHERE m.user_id = ? AND w.owner_user_id != ?
+		ORDER BY created_at ASC`, ownerUserID, ownerUserID, ownerUserID)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +316,7 @@ func (s *Store) ListUserWorkspaces(ctx context.Context, ownerUserID string) ([]W
 	out := make([]WorkspaceRecord, 0)
 	for rows.Next() {
 		var ws WorkspaceRecord
-		if err := rows.Scan(&ws.WorkspaceID, &ws.OwnerUserID, &ws.Name, &ws.CreatedAt); err != nil {
+		if err := rows.Scan(&ws.WorkspaceID, &ws.OwnerUserID, &ws.Name, &ws.Role, &ws.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, ws)
@@ -341,8 +373,8 @@ func (s *Store) GetUserByID(ctx context.Context, userID string) (User, bool, err
 	return u, true, nil
 }
 
-// UserCanAccessWorkspace reports whether userID is permitted to access workspaceID.
-// Built-in operator/admin principals may access any workspace; member users may only access workspaces they own.
+// UserCanAccessWorkspace reports whether userID is permitted to read workspaceID.
+// Built-in operator/admin principals may access any workspace; members/viewers need ownership or workspace membership.
 func (s *Store) UserCanAccessWorkspace(ctx context.Context, userID, workspaceID string) (bool, error) {
 	userID = strings.TrimSpace(userID)
 	workspaceID = strings.TrimSpace(workspaceID)
@@ -357,7 +389,30 @@ func (s *Store) UserCanAccessWorkspace(ctx context.Context, userID, workspaceID 
 	} else if found && u.Role == "admin" {
 		return true, nil
 	}
-	return s.IsWorkspaceOwnedBy(ctx, workspaceID, userID)
+	_, ok, err := s.GetWorkspaceRole(ctx, workspaceID, userID)
+	return ok, err
+}
+
+// UserCanWriteWorkspace reports whether userID may mutate workspaceID (rejects viewer role).
+func (s *Store) UserCanWriteWorkspace(ctx context.Context, userID, workspaceID string) (bool, error) {
+	userID = strings.TrimSpace(userID)
+	workspaceID = strings.TrimSpace(workspaceID)
+	if userID == "" || workspaceID == "" {
+		return false, nil
+	}
+	if userID == "operator" || userID == "local" {
+		return true, nil
+	}
+	if u, found, err := s.GetUserByID(ctx, userID); err != nil {
+		return false, err
+	} else if found && u.Role == "admin" {
+		return true, nil
+	}
+	role, ok, err := s.GetWorkspaceRole(ctx, workspaceID, userID)
+	if err != nil || !ok {
+		return false, err
+	}
+	return role != "viewer", nil
 }
 
 // UserDefaultWorkspace resolves the primary workspace ID for userID.
