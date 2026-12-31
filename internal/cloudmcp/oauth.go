@@ -145,21 +145,17 @@ func (s *OAuthServer) saveToken(ctx context.Context, rec core.OAuthTokenRecord) 
 }
 
 func (s *OAuthServer) lookupToken(ctx context.Context, tokenHash string) (core.OAuthTokenRecord, bool) {
+	if s.cfg.Store != nil {
+		dbRec, found, err := s.cfg.Store.GetOAuthToken(ctx, tokenHash)
+		if err != nil || !found {
+			return core.OAuthTokenRecord{}, false
+		}
+		return dbRec, true
+	}
 	s.mu.RLock()
 	rec, ok := s.tokens[tokenHash]
 	s.mu.RUnlock()
-	if ok {
-		return rec, true
-	}
-	if s.cfg.Store != nil {
-		if dbRec, found, err := s.cfg.Store.GetOAuthToken(ctx, tokenHash); err == nil && found {
-			s.mu.Lock()
-			s.tokens[tokenHash] = dbRec
-			s.mu.Unlock()
-			return dbRec, true
-		}
-	}
-	return core.OAuthTokenRecord{}, false
+	return rec, ok
 }
 
 func (s *OAuthServer) deleteToken(ctx context.Context, tokenHash string) {
@@ -413,14 +409,20 @@ var oauthConsentTmpl = template.Must(template.New("oauth_consent").Parse(`<!doct
       <input type="hidden" name="scope" value="{{.ScopeStr}}">
 
       <div class="field">
-        <label for="workspace_id">Workspace Scope</label>
-        <select id="workspace_id" name="workspace_id" aria-describedby="ws-hint">
+        <span style="font-size:0.75rem;font-weight:500;color:#d4d4d8;">Workspace Scope</span>
+        <div style="display:flex;flex-direction:column;gap:0.375rem;background:#09090b;border:1px solid #27272a;border-radius:10px;padding:0.625rem 0.75rem;" aria-describedby="ws-hint">
+          <label style="display:flex;align-items:center;gap:0.5rem;font-weight:500;color:#fafafa;cursor:pointer;">
+            <input type="checkbox" name="workspace_all" value="1" checked>
+            <span>All my workspaces</span>
+          </label>
           {{range .Workspaces}}
-          <option value="{{.WorkspaceID}}">{{if eq .Name .WorkspaceID}}{{.WorkspaceID}}{{else}}{{.Name}} ({{.WorkspaceID}}){{end}}</option>
+          <label style="display:flex;align-items:center;gap:0.5rem;color:#d4d4d8;cursor:pointer;">
+            <input type="checkbox" name="workspace_ids" value="{{.WorkspaceID}}">
+            <span>{{if eq .Name .WorkspaceID}}{{.WorkspaceID}}{{else}}{{.Name}} ({{.WorkspaceID}}){{end}}</span>
+          </label>
           {{end}}
-          <option value="">All my workspaces</option>
-        </select>
-        <span id="ws-hint" class="hint">Bind this token strictly to one workspace, or grant access across all workspaces you own.</span>
+        </div>
+        <span id="ws-hint" class="hint">Check one or more specific workspaces to restrict this token, or keep "All my workspaces" enabled.</span>
       </div>
 
       <div class="actions">
@@ -618,7 +620,31 @@ func (s *OAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.Request
 	scopeStr := r.FormValue("scope")
 	csrfToken := r.FormValue("csrf_token")
 	decision := r.FormValue("decision")
-	selectedWS := strings.TrimSpace(r.FormValue("workspace_id"))
+	selectedList := r.Form["workspace_ids"]
+	selectedSingle := strings.TrimSpace(r.FormValue("workspace_id"))
+	grantAll := r.FormValue("workspace_all") == "1"
+
+	var requestedWS []string
+	seenWS := make(map[string]bool)
+	addWS := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" || seenWS[v] {
+			return
+		}
+		seenWS[v] = true
+		requestedWS = append(requestedWS, v)
+	}
+	if selectedSingle != "" {
+		addWS(selectedSingle)
+	}
+	for _, raw := range selectedList {
+		addWS(raw)
+	}
+	// If specific workspace boxes were checked, prefer the explicit selection even if "All" stayed checked.
+	selectedWS := ""
+	if len(requestedWS) > 0 {
+		selectedWS = strings.Join(requestedWS, ",")
+	}
 
 	_, resolvedResource, scopes, errStatus, errMsg := s.validateAuthorizeParams(
 		r.Context(), clientID, redirectURI, challenge, method, resource, scopeStr,
@@ -654,17 +680,23 @@ func (s *OAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if selectedWS == "" && !grantAll && len(workspaces) > 0 {
+		http.Error(w, "select at least one workspace or check All my workspaces", http.StatusBadRequest)
+		return
+	}
 	if selectedWS != "" {
-		allowed := false
-		for _, ws := range workspaces {
-			if ws.WorkspaceID == selectedWS {
-				allowed = true
-				break
+		for _, target := range requestedWS {
+			allowed := false
+			for _, ws := range workspaces {
+				if ws.WorkspaceID == target {
+					allowed = true
+					break
+				}
 			}
-		}
-		if !allowed {
-			http.Error(w, "workspace access denied", http.StatusForbidden)
-			return
+			if !allowed {
+				http.Error(w, "workspace access denied", http.StatusForbidden)
+				return
+			}
 		}
 	}
 

@@ -159,7 +159,8 @@ func main() {
 			})
 
 			mcpSrv := mcpserver.NewWithOptions(uiStore, mcpserver.Options{
-				WorkspaceAuthorizer: buildCloudWorkspaceAuthorizer(uiStore, apiHandler.AuthEnabled()),
+				PublicURL:           publicURL,
+				WorkspaceAuthorizer: buildCloudWorkspaceAuthorizer(uiStore, apiHandler.AuthEnabled(), publicURL),
 			})
 			mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 				return mcpSrv
@@ -204,7 +205,7 @@ func main() {
 			}
 
 			notifier := buildNotifierFromEnv()
-			briefs := notify.NewBriefQueue()
+			briefs := notify.NewPersistentBriefQueue(uiStore)
 			deviceKeys := parseDevicePubKeys(devicePubkeysRaw)
 
 			hub := syncpkg.NewHub(store, syncpkg.HubConfig{
@@ -324,16 +325,15 @@ func main() {
 			a2a.NewGateway(uiStore, publicURL, "default").Mount(mux)
 			mux.Handle("/", webui.Handler())
 
-			// Health & Stats
+			// Health probe (public: returns liveness only, never workspace stats)
 			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-				stats, err := store.WorkspaceStats(r.Context(), r.URL.Query().Get("workspace"))
 				w.Header().Set("Content-Type", "application/json")
-				if err != nil {
-					w.WriteHeader(http.StatusInternalServerError)
-					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				if _, err := store.WorkspaceStats(r.Context(), "default"); err != nil {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "service": "relay-cloud"})
 					return
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "relay-cloud", "stats": stats})
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "relay-cloud"})
 			})
 
 			// Pull-only Brief Queue endpoints
@@ -437,7 +437,11 @@ func main() {
 	}
 }
 
-func buildCloudWorkspaceAuthorizer(uiStore *sqlite.Store, authEnabled bool) mcpserver.WorkspaceAuthorizer {
+func buildCloudWorkspaceAuthorizer(uiStore *sqlite.Store, authEnabled bool, publicURL string) mcpserver.WorkspaceAuthorizer {
+	reconnect := "re-approve or create a token in Agents & Connect"
+	if u := strings.TrimRight(strings.TrimSpace(publicURL), "/"); u != "" {
+		reconnect = fmt.Sprintf("re-approve or create a token at %s/app", u)
+	}
 	return func(ctx context.Context, ti *auth.TokenInfo, workspaceID string) (string, error) {
 		if ti == nil || uiStore == nil {
 			return workspaceID, nil
@@ -450,10 +454,32 @@ func buildCloudWorkspaceAuthorizer(uiStore *sqlite.Store, authEnabled bool) mcps
 		}
 		ws := strings.TrimSpace(workspaceID)
 		if boundWS != "" {
-			if ws == "" {
-				ws = boundWS
-			} else if ws != boundWS {
-				return "", fmt.Errorf("permission denied: token is scoped to workspace %s", boundWS)
+			var allowed []string
+			for _, part := range strings.Split(boundWS, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					allowed = append(allowed, p)
+				}
+			}
+			if len(allowed) == 1 {
+				if ws == "" {
+					ws = allowed[0]
+				} else if ws != allowed[0] {
+					return "", fmt.Errorf("permission denied: token is scoped to workspace %q, but request asked for %q — %s", allowed[0], ws, reconnect)
+				}
+			} else if len(allowed) > 1 {
+				if ws == "" {
+					return "", fmt.Errorf("workspace_id is required; this token can access: %s", strings.Join(allowed, ", "))
+				}
+				ok := false
+				for _, a := range allowed {
+					if a == ws {
+						ok = true
+						break
+					}
+				}
+				if !ok {
+					return "", fmt.Errorf("permission denied: token is scoped to workspaces [%s], but request asked for %q — %s", strings.Join(allowed, ", "), ws, reconnect)
+				}
 			}
 		}
 		if !authEnabled {
@@ -464,12 +490,12 @@ func buildCloudWorkspaceAuthorizer(uiStore *sqlite.Store, authEnabled bool) mcps
 		}
 		userID := strings.TrimSpace(ti.UserID)
 		if userID == "" {
-			return "", fmt.Errorf("permission denied: token is missing user identity")
+			return "", fmt.Errorf("permission denied: token is missing user identity — %s", reconnect)
 		}
 		if ws == "" {
 			defWS, err := uiStore.UserDefaultWorkspace(ctx, userID)
 			if err != nil {
-				return "", fmt.Errorf("permission denied: %w", err)
+				return "", fmt.Errorf("permission denied: %w — %s", err, reconnect)
 			}
 			ws = defWS
 		}
@@ -478,7 +504,7 @@ func buildCloudWorkspaceAuthorizer(uiStore *sqlite.Store, authEnabled bool) mcps
 			return "", err
 		}
 		if !ok {
-			return "", fmt.Errorf("permission denied: workspace %q is not accessible to user", ws)
+			return "", fmt.Errorf("permission denied: workspace %q is not accessible to your account — %s", ws, reconnect)
 		}
 		return ws, nil
 	}

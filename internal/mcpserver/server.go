@@ -27,6 +27,7 @@ type WorkspaceAuthorizer func(ctx context.Context, tokenInfo *auth.TokenInfo, wo
 type Options struct {
 	VerifierChecks      []verifier.Check
 	RepoRoot            string
+	PublicURL           string
 	WorkspaceAuthorizer WorkspaceAuthorizer
 }
 
@@ -58,6 +59,28 @@ func NewWithOptions(store *sqlite.Store, opts Options) *mcp.Server {
 	return s
 }
 
+func splitWorkspaceScopes(raw string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		ws := strings.TrimSpace(part)
+		if ws == "" || seen[ws] {
+			continue
+		}
+		seen[ws] = true
+		out = append(out, ws)
+	}
+	return out
+}
+
+func reconnectHint(publicURL string) string {
+	u := strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	if u == "" {
+		return "re-approve or create a token in Agents & Connect"
+	}
+	return fmt.Sprintf("re-approve or create a token at %s/app", u)
+}
+
 func authorizeWorkspace(ctx context.Context, req *mcp.CallToolRequest, opts Options, requestedWS string) (string, error) {
 	var ti *auth.TokenInfo
 	if req != nil && req.Extra != nil && req.Extra.TokenInfo != nil {
@@ -77,11 +100,26 @@ func authorizeWorkspace(ctx context.Context, req *mcp.CallToolRequest, opts Opti
 			boundWS = strings.TrimSpace(v)
 		}
 	}
-	if boundWS != "" {
+	allowed := splitWorkspaceScopes(boundWS)
+	if len(allowed) == 1 {
 		if ws == "" {
-			ws = boundWS
-		} else if ws != boundWS {
-			return "", fmt.Errorf("permission denied: token is scoped to workspace %s", boundWS)
+			ws = allowed[0]
+		} else if ws != allowed[0] {
+			return "", fmt.Errorf("permission denied: token is scoped to workspace %q, but request asked for %q — %s", allowed[0], ws, reconnectHint(opts.PublicURL))
+		}
+	} else if len(allowed) > 1 {
+		if ws == "" {
+			return "", fmt.Errorf("workspace_id is required; this token can access: %s", strings.Join(allowed, ", "))
+		}
+		matched := false
+		for _, a := range allowed {
+			if a == ws {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return "", fmt.Errorf("permission denied: token is scoped to workspaces [%s], but request asked for %q — %s", strings.Join(allowed, ", "), ws, reconnectHint(opts.PublicURL))
 		}
 	}
 	if opts.WorkspaceAuthorizer != nil {
@@ -179,6 +217,9 @@ func registerTaskCreateTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 			return nil, TaskCreateOutput{}, err
 		}
 		in.WorkspaceID = ws
+		if err := store.ValidateSeatExists(ctx, in.WorkspaceID, in.PreferredAgent); err != nil {
+			return nil, TaskCreateOutput{}, err
+		}
 		env, taskID, err := store.CreateTask(ctx, sqlite.CreateTaskParams{
 			WorkspaceID: in.WorkspaceID,
 			TaskID:      in.TaskID,

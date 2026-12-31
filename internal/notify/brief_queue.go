@@ -29,17 +29,34 @@ type APITwinFallback interface {
 	Invoke(ctx context.Context, brief QueuedBrief) (handled bool, err error)
 }
 
+// BriefStore persists queued pull-only briefs across relay-cloud restarts.
+type BriefStore interface {
+	SaveBrief(ctx context.Context, b QueuedBrief) error
+	ListPendingBriefs(ctx context.Context, agentID string) ([]QueuedBrief, error)
+	AckBrief(ctx context.Context, briefID string) error
+}
+
 // BriefQueue stores pending Ready Briefs for pull-only MCP web clients.
 type BriefQueue struct {
 	mu        sync.RWMutex
+	store     BriefStore
 	briefs    map[string]QueuedBrief
 	order     []string
 	fallbacks map[string]APITwinFallback
 }
 
-// NewBriefQueue creates an empty BriefQueue.
+// NewBriefQueue creates an in-memory BriefQueue.
 func NewBriefQueue() *BriefQueue {
 	return &BriefQueue{
+		briefs:    make(map[string]QueuedBrief),
+		fallbacks: make(map[string]APITwinFallback),
+	}
+}
+
+// NewPersistentBriefQueue creates a BriefQueue backed by store so queued briefs survive restarts.
+func NewPersistentBriefQueue(store BriefStore) *BriefQueue {
+	return &BriefQueue{
+		store:     store,
 		briefs:    make(map[string]QueuedBrief),
 		fallbacks: make(map[string]APITwinFallback),
 	}
@@ -64,11 +81,20 @@ func (q *BriefQueue) Enqueue(ctx context.Context, workspaceID, taskID, agentID, 
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339Nano),
 	}
 
-	q.mu.Lock()
-	q.briefs[b.BriefID] = b
-	q.order = append(q.order, b.BriefID)
+	if q.store != nil {
+		if err := q.store.SaveBrief(ctx, b); err != nil {
+			return b, false, err
+		}
+	} else {
+		q.mu.Lock()
+		q.briefs[b.BriefID] = b
+		q.order = append(q.order, b.BriefID)
+		q.mu.Unlock()
+	}
+
+	q.mu.RLock()
 	twin := q.fallbacks[agentID]
-	q.mu.Unlock()
+	q.mu.RUnlock()
 
 	if twin != nil {
 		handled, err := twin.Invoke(ctx, b)
@@ -86,6 +112,12 @@ func (q *BriefQueue) Enqueue(ctx context.Context, workspaceID, taskID, agentID, 
 
 // ListPending returns unacknowledged briefs for agentID (or all agents when agentID == "").
 func (q *BriefQueue) ListPending(agentID string) []QueuedBrief {
+	if q.store != nil {
+		items, err := q.store.ListPendingBriefs(context.Background(), agentID)
+		if err == nil {
+			return items
+		}
+	}
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	out := make([]QueuedBrief, 0)
@@ -104,6 +136,9 @@ func (q *BriefQueue) ListPending(agentID string) []QueuedBrief {
 
 // Ack marks a queued brief as acknowledged.
 func (q *BriefQueue) Ack(briefID string) error {
+	if q.store != nil {
+		return q.store.AckBrief(context.Background(), briefID)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	b, ok := q.briefs[briefID]

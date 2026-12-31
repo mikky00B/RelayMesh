@@ -308,7 +308,7 @@ func TestWorkspaceBoundTokenAndUserScopedAuthorization(t *testing.T) {
 	}
 	if resDeny != nil && len(resDeny.Content) > 0 {
 		txt := resDeny.Content[0].(*mcp.TextContent).Text
-		if !strings.Contains(txt, "permission denied: token is scoped to workspace ws_a") {
+		if !strings.Contains(txt, `permission denied: token is scoped to workspace "ws_a"`) || !strings.Contains(txt, `"ws_b"`) {
 			t.Fatalf("unexpected error text: %s", txt)
 		}
 	}
