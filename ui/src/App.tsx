@@ -18,6 +18,7 @@ import {
   createTask,
   createWorkspace,
   fetchAuthStatus,
+  fetchDigest,
   fetchOverview,
   fetchWorkspaces,
   forkTask,
@@ -132,8 +133,14 @@ export default function App() {
   const [title, setTitle] = useState('');
   const [goal, setGoal] = useState('');
   const [preferredAgent, setPreferredAgent] = useState('');
+  const [requiredCaps, setRequiredCaps] = useState('');
+  const [taskLane, setTaskLane] = useState('');
   const [maxCost, setMaxCost] = useState('2.50');
   const [submitting, setSubmitting] = useState(false);
+
+  const [digestMarkdown, setDigestMarkdown] = useState('');
+  const [digestOpen, setDigestOpen] = useState(false);
+  const [digestLoading, setDigestLoading] = useState(false);
 
   const [newWsName, setNewWsName] = useState('');
   const [creatingWs, setCreatingWs] = useState(false);
@@ -231,7 +238,9 @@ export default function App() {
     }
   }, [authLoaded, isUnauthLocked, route, oauthNext]);
   const isMember = Boolean(authStatus?.auth_enabled && authStatus.authenticated && authStatus.role === 'member');
-  const isReadOnlyDemo = route === '/demo' && (isUnauthLocked || isMember);
+  const activeWsItem = workspaceItems.find((w) => w.workspace_id === (workspace || authStatus?.default_workspace || ''));
+  const isViewer = route === '/app' && activeWsItem?.role === 'viewer';
+  const isReadOnlyDemo = (route === '/demo' && (isUnauthLocked || isMember)) || isViewer;
   const fallbackWS = isMember ? authStatus?.default_workspace || workspaceItems[0]?.workspace_id || '' : 'default';
   const activeWorkspace = route === '/demo' ? demoWorkspace : workspace || fallbackWS;
 
@@ -385,15 +394,23 @@ export default function App() {
     setSubmitting(true);
     try {
       const parsedCost = Number(maxCost);
+      const capsList = requiredCaps
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean);
       await createTask({
         workspace_id: activeWorkspace,
         title: title.trim(),
         goal: goal.trim(),
-        preferred_agent: preferredAgent,
+        preferred_agent: preferredAgent || undefined,
+        required_capabilities: capsList.length > 0 ? capsList : undefined,
+        lane: taskLane.trim() || undefined,
         max_cost_usd: Number.isFinite(parsedCost) && parsedCost > 0 ? parsedCost : undefined,
       });
       setTitle('');
       setGoal('');
+      setRequiredCaps('');
+      setTaskLane('');
       closeNewTaskModal();
       notify('Task created on Blackboard');
       await load();
@@ -673,6 +690,28 @@ export default function App() {
           )}
 
           <div className="flex items-center gap-2 shrink-0">
+            {shouldLoadDashboard && (
+              <button
+                type="button"
+                disabled={digestLoading}
+                onClick={async () => {
+                  if (!activeWorkspace) return;
+                  setDigestLoading(true);
+                  try {
+                    const d = await fetchDigest(activeWorkspace);
+                    setDigestMarkdown(d.markdown);
+                    setDigestOpen(true);
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Failed to generate digest');
+                  } finally {
+                    setDigestLoading(false);
+                  }
+                }}
+                className="rm-btn hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#111114] px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-[#18181b] cursor-pointer"
+              >
+                {digestLoading ? 'Digest…' : 'Digest'}
+              </button>
+            )}
             {isReadOnlyDemo ? (
               <button
                 type="button"
@@ -990,7 +1029,21 @@ export default function App() {
               />
             )}
             {tab === 'artifacts' && (
-              <ArtifactDiff workspace={activeWorkspace} artifacts={data?.artifacts ?? []} />
+              <ArtifactDiff
+                workspace={activeWorkspace}
+                artifacts={data?.artifacts ?? []}
+                readOnly={isReadOnlyDemo}
+                onPromoteDecision={async (art) => {
+                  await pinDecision({
+                    workspace_id: activeWorkspace,
+                    scope: 'artifact',
+                    statement: `Adopted ${art.title} (${art.artifact_id}@v${art.version})`,
+                    rationale: `SHA-256 ${art.sha256.slice(0, 12)}`,
+                  });
+                  notify(`Promoted ${art.artifact_id}@v${art.version} to pinned decision`);
+                  await load();
+                }}
+              />
             )}
             {tab === 'timeline' && (
               <EventTimeline events={data?.events ?? []} onReplay={handleReplay} readOnly={isReadOnlyDemo} />
@@ -1115,6 +1168,33 @@ export default function App() {
                 />
               </div>
             </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label htmlFor="nt-caps" className="block text-xs font-medium text-zinc-300">
+                  Required capabilities (optional)
+                </label>
+                <input
+                  id="nt-caps"
+                  value={requiredCaps}
+                  onChange={(e) => setRequiredCaps(e.target.value)}
+                  placeholder="code_edit, run_tests"
+                  className="w-full rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="nt-lane" className="block text-xs font-medium text-zinc-300">
+                  Subagent lane (optional)
+                </label>
+                <input
+                  id="nt-lane"
+                  value={taskLane}
+                  onChange={(e) => setTaskLane(e.target.value)}
+                  placeholder="e.g. research, review"
+                  className="w-full rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                />
+              </div>
+            </div>
           </div>
 
           <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-zinc-800 bg-[#09090b]/40 rounded-b-[14px]">
@@ -1135,6 +1215,57 @@ export default function App() {
           </div>
         </form>
       </dialog>
+
+      {/* Manager Digest Modal */}
+      {digestOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Manager Standup Digest"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDigestOpen(false);
+          }}
+        >
+          <div className="w-full max-w-xl rounded-2xl border border-zinc-800 bg-[#111114] shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800">
+              <h2 className="text-sm font-semibold text-zinc-50">Manager Standup Digest</h2>
+              <button
+                type="button"
+                aria-label="Close digest"
+                onClick={() => setDigestOpen(false)}
+                className="rounded-md p-1 text-zinc-400 hover:bg-[#222226] hover:text-zinc-100 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              <pre className="rounded-lg border border-zinc-800 bg-[#09090b] p-3.5 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap max-h-96 overflow-auto m-0">
+                {digestMarkdown}
+              </pre>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(digestMarkdown);
+                    notify('Copied standup digest');
+                  }}
+                  className="rm-btn rounded-lg border border-zinc-700 bg-[#18181b] px-3.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-[#222226] cursor-pointer"
+                >
+                  Copy Markdown
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDigestOpen(false)}
+                  className="rm-btn rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Native <dialog> for New Workspace */}
       <dialog

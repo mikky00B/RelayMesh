@@ -16,6 +16,8 @@ export interface TaskSummary {
   contract: {
     goal: string;
     preferred_agent?: string;
+    required_capabilities?: string[];
+    lane?: string;
     budget?: {
       max_hops?: number;
       max_turns?: number;
@@ -31,6 +33,7 @@ export interface TaskMessage {
   task_id?: string;
   author_id: string;
   body: string;
+  lane?: string;
   mentions?: string[];
   artifact_refs?: { artifact_id: string; version?: number }[];
   tainted: boolean;
@@ -117,6 +120,7 @@ export interface WorkspaceAgent {
   capabilities: string[];
   command?: string;
   webhook_url?: string;
+  is_manager?: boolean;
   created_at?: string;
 }
 
@@ -201,8 +205,54 @@ export interface OverviewResponse {
 export interface WorkspaceItem {
   workspace_id: string;
   name: string;
+  role?: string;
   readonly?: boolean;
   created_at?: string;
+}
+
+export interface WorkspaceDigest {
+  workspace_id: string;
+  generated_at: string;
+  managers: string[];
+  completed_count: number;
+  failed_count: number;
+  queued_count: number;
+  running_count: number;
+  open_gate_count: number;
+  recent_completed: TaskSummary[];
+  stuck_tasks: TaskSummary[];
+  pinned_decisions: DecisionSummary[];
+  markdown: string;
+}
+
+export interface WorkspaceMember {
+  workspace_id: string;
+  user_id: string;
+  email: string;
+  role: 'owner' | 'admin' | 'member' | 'viewer';
+  invited_by?: string;
+  created_at: string;
+}
+
+export interface WorkspaceInvite {
+  invite_id: string;
+  workspace_id: string;
+  email: string;
+  role: 'admin' | 'member' | 'viewer';
+  invited_by: string;
+  created_at: string;
+  accepted_at?: string;
+}
+
+export interface AuditEntry {
+  audit_id: string;
+  workspace_id: string;
+  actor_id: string;
+  actor_email?: string;
+  action: string;
+  target?: string;
+  detail?: string;
+  created_at: string;
 }
 
 export interface AuthStatus {

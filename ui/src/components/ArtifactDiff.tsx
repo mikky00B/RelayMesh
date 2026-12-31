@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Check, Columns2, Copy, FileCode2, Rows3 } from 'lucide-react';
+import { AlertTriangle, Check, Columns2, Copy, Download, FileCode2, Pin, Rows3, Search } from 'lucide-react';
 import { fetchArtifactVersions } from '../api';
 import type { ArtifactSummary, ArtifactVersion } from '../types';
 import { computeLineDiff } from '../utils/diff';
@@ -7,16 +7,21 @@ import { computeLineDiff } from '../utils/diff';
 interface Props {
   workspace: string;
   artifacts: ArtifactSummary[];
+  readOnly?: boolean;
+  onPromoteDecision?: (artifact: ArtifactVersion) => Promise<void> | void;
 }
 
 type DiffViewMode = 'split' | 'unified';
 
-export function ArtifactDiff({ workspace, artifacts }: Props) {
+export function ArtifactDiff({ workspace, artifacts, readOnly = false, onPromoteDecision }: Props) {
   const [selectedId, setSelectedId] = useState<string>('');
   const [versions, setVersions] = useState<ArtifactVersion[]>([]);
   const [leftVer, setLeftVer] = useState<number>(1);
   const [rightVer, setRightVer] = useState<number>(1);
   const [viewMode, setViewMode] = useState<DiffViewMode>('split');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [collapseUnchanged, setCollapseUnchanged] = useState(false);
+  const [promoting, setPromoting] = useState(false);
   const [copiedHash, setCopiedHash] = useState(false);
 
   // Default to the first multi-version patch artifact for immediate diff value
@@ -64,6 +69,53 @@ export function ArtifactDiff({ workspace, artifacts }: Props) {
       // Clipboard API unavailable
     }
   };
+
+  const downloadArtifact = () => {
+    if (!right) return;
+    const ext = right.mime_type?.includes('markdown') || right.kind === 'doc' ? 'md' : 'txt';
+    const blob = new Blob([right.content ?? ''], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${right.artifact_id}-v${right.version}.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePromote = async () => {
+    if (!right || !onPromoteDecision || readOnly || promoting) return;
+    setPromoting(true);
+    try {
+      await onPromoteDecision(right);
+    } finally {
+      setPromoting(false);
+    }
+  };
+
+  const query = searchQuery.trim().toLowerCase();
+  const singleLines = useMemo(() => {
+    const raw = (right?.content ?? '').replace(/\r\n/g, '\n').split('\n');
+    if (!query) return raw.map((text, idx) => ({ text, line: idx + 1 }));
+    return raw
+      .map((text, idx) => ({ text, line: idx + 1 }))
+      .filter((item) => item.text.toLowerCase().includes(query));
+  }, [right?.content, query]);
+
+  const filteredRows = useMemo(() => {
+    return diff.rows.filter((row) => {
+      if (collapseUnchanged && row.left?.type !== 'del' && row.right?.type !== 'add') return false;
+      if (!query) return true;
+      return (row.left?.text ?? '').toLowerCase().includes(query) || (row.right?.text ?? '').toLowerCase().includes(query);
+    });
+  }, [diff.rows, collapseUnchanged, query]);
+
+  const filteredLines = useMemo(() => {
+    return diff.lines.filter((line) => {
+      if (collapseUnchanged && line.type === 'same') return false;
+      if (!query) return true;
+      return line.text.toLowerCase().includes(query);
+    });
+  }, [diff.lines, collapseUnchanged, query]);
 
   if (artifacts.length === 0) {
     return (
@@ -205,6 +257,56 @@ export function ArtifactDiff({ workspace, artifacts }: Props) {
               </button>
             </div>
 
+            <div className="relative">
+              <Search className="h-3 w-3 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="Filter artifact lines"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search…"
+                className="w-32 rounded-md border border-zinc-800 bg-[#09090b] pl-6 pr-2 py-1 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-500"
+              />
+            </div>
+
+            {!isSingleVersion && (
+              <button
+                type="button"
+                onClick={() => setCollapseUnchanged((v) => !v)}
+                className={`rm-btn rounded-md border px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                  collapseUnchanged
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                    : 'border-zinc-800 bg-[#09090b] text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {collapseUnchanged ? 'Changes only' : 'Collapse unchanged'}
+              </button>
+            )}
+
+            {right && (
+              <button
+                type="button"
+                onClick={downloadArtifact}
+                title="Download this artifact version"
+                className="rm-btn inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-[#09090b] px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-600 hover:text-zinc-100 cursor-pointer"
+              >
+                <Download className="h-3 w-3" aria-hidden="true" />
+                <span>Download</span>
+              </button>
+            )}
+
+            {right && !readOnly && onPromoteDecision && (
+              <button
+                type="button"
+                disabled={promoting}
+                onClick={() => void handlePromote()}
+                className="rm-btn inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer"
+              >
+                <Pin className="h-3 w-3" aria-hidden="true" />
+                <span>{promoting ? 'Pinning…' : 'Promote to Decision'}</span>
+              </button>
+            )}
+
             {right?.sha256 && (
               <button
                 type="button"
@@ -232,13 +334,13 @@ export function ArtifactDiff({ workspace, artifacts }: Props) {
         <div className="flex-1 overflow-auto font-mono text-[12px] leading-5">
           {isSingleVersion ? (
             <div className="divide-y divide-zinc-900/60">
-              {(right?.content ?? '').replace(/\r\n/g, '\n').split('\n').map((line, i) => (
-                <div key={i} className="grid grid-cols-[44px_1fr] hover:bg-[#111114]">
+              {singleLines.map((item) => (
+                <div key={item.line} className="grid grid-cols-[44px_1fr] hover:bg-[#111114]">
                   <span className="select-none px-2.5 py-0.5 text-right text-[11px] text-zinc-600 tabular-nums border-r border-zinc-900">
-                    {i + 1}
+                    {item.line}
                   </span>
                   <pre className="px-3 py-0.5 text-zinc-200 whitespace-pre overflow-x-auto m-0">
-                    {line || ' '}
+                    {item.text || ' '}
                   </pre>
                 </div>
               ))}
@@ -253,7 +355,7 @@ export function ArtifactDiff({ workspace, artifacts }: Props) {
                   Version <code className="text-zinc-200">v{right?.version}</code>
                 </div>
               </div>
-              {diff.rows.map((row, idx) => (
+              {filteredRows.map((row, idx) => (
                 <div key={idx} className="grid grid-cols-2">
                   <div
                     className={`grid grid-cols-[40px_1fr] border-r border-zinc-800/80 ${
@@ -292,7 +394,7 @@ export function ArtifactDiff({ workspace, artifacts }: Props) {
             </div>
           ) : (
             <div>
-              {diff.lines.map((line, idx) => (
+              {filteredLines.map((line, idx) => (
                 <div
                   key={idx}
                   className={`grid grid-cols-[40px_40px_20px_1fr] ${

@@ -154,6 +154,11 @@ function TaskNode({ data }: NodeProps<Node<TaskNodeData>>) {
             <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
             {meta.label}
           </span>
+          {task.contract?.lane && (
+            <span className="inline-flex items-center rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-300">
+              lane: {task.contract.lane}
+            </span>
+          )}
           {task.tainted && (
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
               <AlertTriangle className="h-2.5 w-2.5" />
@@ -294,6 +299,7 @@ export function TaskDAG({
   const [busyAction, setBusyAction] = useState<string>('');
   const [reassignTarget, setReassignTarget] = useState<string>('');
   const [replyBody, setReplyBody] = useState<string>('');
+  const [replyLane, setReplyLane] = useState<string>('');
   const [replyPin, setReplyPin] = useState<boolean>(false);
   const [sendingReply, setSendingReply] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string>('');
@@ -369,10 +375,12 @@ export function TaskDAG({
       await postTaskMessage(selectedTaskId, {
         workspace_id: workspace,
         body: replyBody.trim(),
+        lane: replyLane.trim() || undefined,
         pin_decision: replyPin,
         decision_scope: 'task',
       });
       setReplyBody('');
+      setReplyLane('');
       setReplyPin(false);
       onNotify?.(replyPin ? 'Posted reply and pinned decision' : 'Posted reply to task thread');
       await Promise.all([loadMessages(workspace, selectedTaskId), onRefresh?.()]);
@@ -782,6 +790,11 @@ export function TaskDAG({
                         <span className="font-mono font-medium text-emerald-300 truncate">
                           {msg.author_id}
                         </span>
+                        {msg.lane && (
+                          <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1 font-mono text-[9px] text-sky-300 shrink-0">
+                            {msg.lane}
+                          </span>
+                        )}
                         <div className="flex items-center gap-1.5 shrink-0">
                           {msg.tainted && (
                             <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0.2 font-semibold text-amber-300">
@@ -823,16 +836,25 @@ export function TaskDAG({
                     placeholder="Post a note, decision, or follow-up…"
                     className="w-full rounded-lg border border-zinc-700 bg-[#09090b] px-2.5 py-2 text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 resize-none"
                   />
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="inline-flex items-center gap-1.5 text-[10px] text-zinc-400 cursor-pointer">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-[10px] text-zinc-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={replyPin}
+                          onChange={(e) => setReplyPin(e.target.checked)}
+                          className="rounded border-zinc-600"
+                        />
+                        <span>Pin</span>
+                      </label>
                       <input
-                        type="checkbox"
-                        checked={replyPin}
-                        onChange={(e) => setReplyPin(e.target.checked)}
-                        className="rounded border-zinc-600"
+                        value={replyLane}
+                        onChange={(e) => setReplyLane(e.target.value)}
+                        placeholder="lane (opt.)"
+                        aria-label="Reply subagent lane"
+                        className="w-24 rounded border border-zinc-800 bg-[#09090b] px-1.5 py-0.5 font-mono text-[10px] text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-500"
                       />
-                      <span>Pin as decision</span>
-                    </label>
+                    </div>
                     <button
                       type="submit"
                       disabled={!replyBody.trim() || sendingReply}

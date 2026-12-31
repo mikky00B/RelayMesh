@@ -15,14 +15,27 @@ import {
   deleteDevice,
   deleteToken,
   fetchAgents,
+  fetchAuditLog,
   fetchDevices,
+  fetchMembers,
   fetchOAuthGrants,
   fetchTokens,
+  inviteMember,
   registerDevice,
+  removeMember,
   revokeOAuthGrant,
   saveAgent,
 } from '../api';
-import type { AgentsResponse, OAuthGrant, UserDevice, WorkspaceAgent, WorkspaceToken } from '../types';
+import type {
+  AgentsResponse,
+  AuditEntry,
+  OAuthGrant,
+  UserDevice,
+  WorkspaceAgent,
+  WorkspaceInvite,
+  WorkspaceMember,
+  WorkspaceToken,
+} from '../types';
 
 interface Props {
   workspace: string;
@@ -126,6 +139,12 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
   const [tokens, setTokens] = useState<WorkspaceToken[]>([]);
   const [devices, setDevices] = useState<UserDevice[]>([]);
   const [grants, setGrants] = useState<OAuthGrant[]>([]);
+  const [members, setMembers] = useState<WorkspaceMember[]>([]);
+  const [invites, setInvites] = useState<WorkspaceInvite[]>([]);
+  const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState<'admin' | 'member' | 'viewer'>('member');
+  const [inviting, setInviting] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const [agentId, setAgentId] = useState('');
@@ -133,6 +152,8 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
   const [driver, setDriver] = useState('codex');
   const [trustTier, setTrustTier] = useState('T1_SANDBOXED');
   const [rolePrompt, setRolePrompt] = useState('');
+  const [capabilitiesRaw, setCapabilitiesRaw] = useState('');
+  const [isManager, setIsManager] = useState(false);
   const [command, setCommand] = useState('');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [savingAgent, setSavingAgent] = useState(false);
@@ -151,18 +172,26 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
       const agentsRes = await fetchAgents(workspace);
       setMeta(agentsRes);
       if (!readOnly) {
-        const [toks, devs, oauthGrants] = await Promise.all([
+        const [toks, devs, oauthGrants, team, audit] = await Promise.all([
           fetchTokens(workspace).catch(() => []),
           fetchDevices().catch(() => []),
           fetchOAuthGrants().catch(() => []),
+          fetchMembers(workspace).catch(() => ({ members: [], invites: [] })),
+          fetchAuditLog(workspace).catch(() => []),
         ]);
         setTokens(toks);
         setDevices(devs);
         setGrants(oauthGrants);
+        setMembers(team.members);
+        setInvites(team.invites);
+        setAuditEntries(audit);
       } else {
         setTokens([]);
         setDevices([]);
         setGrants([]);
+        setMembers([]);
+        setInvites([]);
+        setAuditEntries([]);
       }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to load agents');
@@ -200,6 +229,10 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
           : driver === 'custom-cli'
             ? 'push_cli'
             : drv?.wake_mode || 'pull_mcp_only';
+      const customCaps = capabilitiesRaw
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean);
       await saveAgent({
         workspace_id: workspace,
         agent_id: agentId.trim().toLowerCase(),
@@ -208,13 +241,16 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
         wake_mode: effectiveWake,
         trust_tier: trustTier,
         role_prompt: rolePrompt.trim(),
-        capabilities: drv?.capabilities || [],
+        capabilities: customCaps.length > 0 ? customCaps : drv?.capabilities || [],
         command: command.trim() || undefined,
         webhook_url: webhookUrl.trim() || undefined,
+        is_manager: isManager,
       });
       setAgentId('');
       setDisplayName('');
       setRolePrompt('');
+      setCapabilitiesRaw('');
+      setIsManager(false);
       setCommand('');
       setWebhookUrl('');
       onNotify('Saved agent seat');
@@ -303,6 +339,37 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
       await loadAll();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to revoke OAuth grant');
+    }
+  };
+
+  const handleInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (readOnly || !inviteEmail.trim() || inviting) return;
+    setInviting(true);
+    try {
+      const res = await inviteMember({
+        workspace_id: workspace,
+        email: inviteEmail.trim(),
+        role: inviteRole,
+      });
+      setInviteEmail('');
+      onNotify(res.member ? `Added ${res.member.email} as ${res.member.role}` : `Invited ${res.invite.email} as ${res.invite.role}`);
+      await loadAll();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to invite member');
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const handleRemoveMember = async (targetId: string) => {
+    if (readOnly) return;
+    try {
+      await removeMember(workspace, targetId);
+      onNotify('Updated team access');
+      await loadAll();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to remove member');
     }
   };
 
@@ -399,6 +466,11 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-semibold text-zinc-100">{a.display_name}</span>
                       <code className="text-[11px] font-mono text-emerald-400">{a.agent_id}</code>
+                      {a.is_manager && (
+                        <span className="rounded-full border border-violet-500/35 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium text-violet-300">
+                          manager
+                        </span>
+                      )}
                       <span
                         className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
                           a.wake_mode === 'pull_mcp_only'
@@ -489,6 +561,23 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
                   placeholder="Optional wake webhook URL (https://...)"
                   className="rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
                 />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
+                <input
+                  value={capabilitiesRaw}
+                  onChange={(e) => setCapabilitiesRaw(e.target.value)}
+                  placeholder="Capabilities (e.g. code_edit, research)"
+                  className="sm:col-span-2 rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                />
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isManager}
+                    onChange={(e) => setIsManager(e.target.checked)}
+                    className="rounded border-zinc-600"
+                  />
+                  <span>Manager seat</span>
+                </label>
               </div>
               <div className="flex flex-col sm:flex-row gap-3">
                 <input
@@ -725,6 +814,127 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
           </div>
         </section>
       </div>
+
+      {/* Section 4: Team Access & Audit Log */}
+      {!readOnly && (
+        <section className="rounded-xl border border-zinc-800 bg-[#111114] overflow-hidden">
+          <div className="px-5 py-4 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-50">Team Access &amp; Audit Log</h2>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Invite collaborators by email with <code>owner</code> / <code>admin</code> / <code>member</code> / <code>viewer</code> roles.
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-zinc-500">{members.length} member{members.length === 1 ? '' : 's'}</span>
+          </div>
+
+          <div className="p-5 grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+            <div className="space-y-3">
+              <form onSubmit={(e) => void handleInvite(e)} className="flex flex-wrap gap-2">
+                <input
+                  type="email"
+                  required
+                  value={inviteEmail}
+                  onChange={(e) => setInviteEmail(e.target.value)}
+                  placeholder="teammate@company.com"
+                  className="flex-1 min-w-[180px] rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                />
+                <select
+                  aria-label="Member role"
+                  value={inviteRole}
+                  onChange={(e) => setInviteRole(e.target.value as 'admin' | 'member' | 'viewer')}
+                  className="rounded-lg border border-zinc-700 bg-[#09090b] px-2.5 py-2 text-xs text-zinc-100 focus:border-emerald-500"
+                >
+                  <option value="member">member</option>
+                  <option value="admin">admin</option>
+                  <option value="viewer">viewer (read-only)</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={inviting}
+                  className="rm-btn rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {inviting ? 'Inviting…' : 'Invite'}
+                </button>
+              </form>
+
+              <div className="divide-y divide-zinc-800/80 rounded-lg border border-zinc-800 bg-[#09090b]/60">
+                {members.map((m) => (
+                  <div key={m.user_id} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-zinc-100 truncate">{m.email || m.user_id}</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="rounded-full border border-zinc-700 bg-zinc-800/70 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                        {m.role}
+                      </span>
+                      {m.role !== 'owner' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveMember(m.user_id)}
+                          aria-label={`Remove ${m.email || m.user_id}`}
+                          className="text-zinc-500 hover:text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {invites.map((inv) => (
+                  <div key={inv.invite_id} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-zinc-300 truncate">{inv.email}</div>
+                      <div className="text-[10px] text-amber-300">pending invite</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-300">
+                        {inv.role}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveMember(inv.invite_id)}
+                        aria-label={`Cancel invite for ${inv.email}`}
+                        className="text-zinc-500 hover:text-red-300 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {members.length === 0 && invites.length === 0 && (
+                  <div className="px-3 py-3 text-zinc-500">No collaborators invited yet.</div>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-zinc-400">Recent Audit Log</div>
+              {auditEntries.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-zinc-800 bg-[#09090b]/50 px-3 py-3 text-zinc-500">
+                  Team actions (invites, token revocations, gate approvals, reassignments) appear here.
+                </div>
+              ) : (
+                <div className="divide-y divide-zinc-800/80 rounded-lg border border-zinc-800 bg-[#09090b]/60 max-h-56 overflow-auto">
+                  {auditEntries.map((a) => (
+                    <div key={a.audit_id} className="px-3 py-2 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-mono text-emerald-300">{a.action}</span>
+                        <span className="text-[10px] text-zinc-500">{formatTimestamp(a.created_at)}</span>
+                      </div>
+                      <div className="text-[10px] text-zinc-400 truncate">
+                        {a.actor_email || a.actor_id}
+                        {a.target ? ` → ${a.target}` : ''}
+                        {a.detail ? ` (${a.detail})` : ''}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

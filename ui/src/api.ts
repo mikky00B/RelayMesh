@@ -1,6 +1,7 @@
 import type {
   AgentsResponse,
   ArtifactVersion,
+  AuditEntry,
   AuthStatus,
   DecisionSummary,
   OAuthGrant,
@@ -8,7 +9,10 @@ import type {
   TaskMessage,
   UserDevice,
   WorkspaceAgent,
+  WorkspaceDigest,
+  WorkspaceInvite,
   WorkspaceItem,
+  WorkspaceMember,
   WorkspaceToken,
 } from './types';
 
@@ -138,6 +142,8 @@ export async function createTask(payload: {
   title: string;
   goal: string;
   preferred_agent?: string;
+  required_capabilities?: string[];
+  lane?: string;
   max_cost_usd?: number;
 }): Promise<{ task_id: string }> {
   const res = await fetch('/api/v1/tasks', {
@@ -180,6 +186,7 @@ export async function postTaskMessage(
   payload: {
     workspace_id: string;
     body: string;
+    lane?: string;
     author_id?: string;
     pin_decision?: boolean;
     decision_scope?: string;
@@ -323,6 +330,7 @@ export async function saveAgent(payload: {
   capabilities?: string[];
   command?: string;
   webhook_url?: string;
+  is_manager?: boolean;
 }): Promise<WorkspaceAgent> {
   const res = await fetch('/api/v1/agents', {
     method: 'POST',
@@ -409,4 +417,53 @@ export async function revokeOAuthGrant(clientId: string): Promise<void> {
     credentials: 'same-origin',
   });
   if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+}
+
+export async function fetchDigest(workspace: string): Promise<WorkspaceDigest> {
+  const res = await fetch(`/api/v1/digest?workspace=${encodeURIComponent(workspace)}`, {
+    credentials: 'same-origin',
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function fetchMembers(workspace: string): Promise<{ members: WorkspaceMember[]; invites: WorkspaceInvite[] }> {
+  const res = await fetch(`/api/v1/members?workspace=${encodeURIComponent(workspace)}`, {
+    credentials: 'same-origin',
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  const data = (await res.json()) as { members?: WorkspaceMember[]; invites?: WorkspaceInvite[] };
+  return { members: data.members ?? [], invites: data.invites ?? [] };
+}
+
+export async function inviteMember(payload: {
+  workspace_id: string;
+  email: string;
+  role: 'admin' | 'member' | 'viewer';
+}): Promise<{ ok: boolean; invite: WorkspaceInvite; member?: WorkspaceMember }> {
+  const res = await fetch('/api/v1/members/invite', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function removeMember(workspace: string, targetId: string): Promise<void> {
+  const res = await fetch(
+    `/api/v1/members/${encodeURIComponent(targetId)}?workspace=${encodeURIComponent(workspace)}`,
+    { method: 'DELETE', credentials: 'same-origin' }
+  );
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+}
+
+export async function fetchAuditLog(workspace: string): Promise<AuditEntry[]> {
+  const res = await fetch(`/api/v1/audit?workspace=${encodeURIComponent(workspace)}`, {
+    credentials: 'same-origin',
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  const data = (await res.json()) as { entries?: AuditEntry[] };
+  return data.entries ?? [];
 }
