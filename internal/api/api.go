@@ -80,6 +80,9 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/devices", h.handleRegisterDevice)
 	mux.HandleFunc("DELETE /api/v1/devices/{device_id}", h.handleDeleteDevice)
 
+	mux.HandleFunc("GET /api/v1/oauth/grants", h.handleListOAuthGrants)
+	mux.HandleFunc("DELETE /api/v1/oauth/grants/{client_id}", h.handleRevokeOAuthGrant)
+
 	mux.HandleFunc("GET /api/v1/overview", h.handleOverview)
 	mux.HandleFunc("GET /api/v1/events", h.handleEvents)
 	mux.HandleFunc("GET /api/v1/artifacts/{artifact_id}/versions", h.handleArtifactVersions)
@@ -88,6 +91,9 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/tasks/{task_id}/messages", h.handleTaskMessages)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/complete", h.handleCompleteTask)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/retry", h.handleRetryTask)
+	mux.HandleFunc("POST /api/v1/tasks/{task_id}/reassign", h.handleReassignTask)
+	mux.HandleFunc("POST /api/v1/tasks/{task_id}/cancel", h.handleCancelTask)
+	mux.HandleFunc("POST /api/v1/tasks/{task_id}/nudge", h.handleNudgeTask)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/fork", h.handleForkTask)
 	mux.HandleFunc("POST /api/v1/gates/{gate_id}/resolve", h.handleResolveGate)
 	mux.HandleFunc("GET /api/v1/stream", h.handleStream)
@@ -473,6 +479,8 @@ func (h *Handler) handleUpsertAgent(w http.ResponseWriter, r *http.Request) {
 		TrustTier    string   `json:"trust_tier"`
 		RolePrompt   string   `json:"role_prompt"`
 		Capabilities []string `json:"capabilities"`
+		Command      string   `json:"command"`
+		WebhookURL   string   `json:"webhook_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -483,6 +491,9 @@ func (h *Handler) handleUpsertAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID); !ok {
 		return
+	}
+	if req.WakeMode == "" && strings.TrimSpace(req.WebhookURL) != "" {
+		req.WakeMode = string(adapter.WakePushWebhook)
 	}
 	if req.WakeMode == "" && h.reg != nil {
 		if drv, ok := h.reg.Get(req.Driver); ok {
@@ -501,6 +512,8 @@ func (h *Handler) handleUpsertAgent(w http.ResponseWriter, r *http.Request) {
 		TrustTier:    req.TrustTier,
 		RolePrompt:   req.RolePrompt,
 		Capabilities: req.Capabilities,
+		Command:      req.Command,
+		WebhookURL:   req.WebhookURL,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -721,6 +734,10 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "title and goal are required")
 		return
 	}
+	if err := h.store.ValidateSeatExists(r.Context(), req.WorkspaceID, req.PreferredAgent); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	tier := core.TrustT1Sandboxed
 	if req.TrustTier == string(core.TrustT0Untrusted) {
 		tier = core.TrustT0Untrusted
@@ -926,6 +943,193 @@ func (h *Handler) handleRetryTask(w http.ResponseWriter, r *http.Request) {
 		"event_id": env.EventID,
 		"seq":      env.Seq,
 	})
+}
+
+func (h *Handler) handleReassignTask(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		AgentID     string `json:"agent_id"`
+		Reason      string `json:"reason"`
+		ActorID     string `json:"actor_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("task_id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "task_id is required")
+		return
+	}
+	actorID := strings.TrimSpace(req.ActorID)
+	if actorID == "" {
+		if p.Email != "" {
+			actorID = p.Email
+		} else {
+			actorID = "human:ui"
+		}
+	}
+	env, err := h.store.ReassignTask(r.Context(), req.WorkspaceID, taskID, req.AgentID, actorID, req.Reason)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if h.cfg.OnNudge != nil {
+		h.cfg.OnNudge(req.WorkspaceID, taskID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"event_id": env.EventID,
+		"seq":      env.Seq,
+		"agent_id": strings.ToLower(strings.TrimSpace(req.AgentID)),
+	})
+}
+
+func (h *Handler) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		Reason      string `json:"reason"`
+		ActorID     string `json:"actor_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("task_id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "task_id is required")
+		return
+	}
+	actorID := strings.TrimSpace(req.ActorID)
+	if actorID == "" {
+		if p.Email != "" {
+			actorID = p.Email
+		} else {
+			actorID = "human:ui"
+		}
+	}
+	env, err := h.store.CancelTask(r.Context(), req.WorkspaceID, taskID, actorID, req.Reason)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if h.cfg.OnNudge != nil {
+		h.cfg.OnNudge(req.WorkspaceID, taskID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"event_id": env.EventID,
+		"seq":      env.Seq,
+	})
+}
+
+func (h *Handler) handleNudgeTask(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		Reason      string `json:"reason"`
+		ActorID     string `json:"actor_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("task_id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "task_id is required")
+		return
+	}
+	actorID := strings.TrimSpace(req.ActorID)
+	if actorID == "" {
+		if p.Email != "" {
+			actorID = p.Email
+		} else {
+			actorID = "human:ui"
+		}
+	}
+	env, err := h.store.NudgeTask(r.Context(), req.WorkspaceID, taskID, actorID, req.Reason)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if h.cfg.OnNudge != nil {
+		h.cfg.OnNudge(req.WorkspaceID, taskID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"event_id": env.EventID,
+		"seq":      env.Seq,
+	})
+}
+
+func (h *Handler) handleListOAuthGrants(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	grants, err := h.store.ListUserOAuthGrants(r.Context(), p.UserID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"grants": grants})
+}
+
+func (h *Handler) handleRevokeOAuthGrant(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.requestPrincipal(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	clientID := strings.TrimSpace(r.PathValue("client_id"))
+	if clientID == "" {
+		writeErr(w, http.StatusBadRequest, "client_id is required")
+		return
+	}
+	if err := h.store.RevokeUserOAuthGrant(r.Context(), p.UserID, clientID); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handler) handleResolveGate(w http.ResponseWriter, r *http.Request) {

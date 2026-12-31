@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/mikky00B/RelayMesh/internal/adapter"
+	"github.com/mikky00B/RelayMesh/internal/adapters"
 	"github.com/mikky00B/RelayMesh/internal/core"
+	"github.com/mikky00B/RelayMesh/internal/security"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
 	"github.com/mikky00B/RelayMesh/internal/verifier"
 	"github.com/mikky00B/RelayMesh/internal/worktree"
@@ -72,6 +74,7 @@ type Config struct {
 	RunTimeout            time.Duration
 	WorktreeRetention     time.Duration // 0 disables auto-pruning; relayd serve defaults to DefaultWorktreeRetention (1h)
 	WorktreePruneInterval time.Duration
+	TaskTokenSecret       []byte
 	VerifierChecks        []verifier.Check
 }
 
@@ -326,30 +329,96 @@ func (s *Supervisor) StepOnce(ctx context.Context) (int, error) {
 	return dispatched, nil
 }
 
-func (s *Supervisor) resolveAdapter(task core.TaskSummary) adapter.AgentAdapter {
-	candidates := []string{task.AssignedAgent, task.Contract.PreferredAgent}
-	for _, id := range candidates {
-		if id == "" {
-			continue
+func (s *Supervisor) resolveAdapter(ctx context.Context, task core.TaskSummary) (adapter.AgentAdapter, error) {
+	targetID := strings.ToLower(strings.TrimSpace(task.AssignedAgent))
+	if targetID == "" {
+		targetID = strings.ToLower(strings.TrimSpace(task.Contract.PreferredAgent))
+	}
+
+	seats, _ := s.store.ListWorkspaceAgents(ctx, s.cfg.WorkspaceID)
+	if targetID != "" {
+		for _, seat := range seats {
+			if seat.AgentID == targetID {
+				return s.buildSeatAdapter(seat)
+			}
 		}
-		if adp, ok := s.reg.Get(id); ok {
-			return adp
+		if len(seats) > 0 {
+			names := make([]string, 0, len(seats))
+			for _, seat := range seats {
+				names = append(names, seat.AgentID)
+			}
+			return nil, fmt.Errorf("no seat %q exists in workspace %q (configured seats: %s) — reassign the task or add the seat in Agents & Connect", targetID, s.cfg.WorkspaceID, strings.Join(names, ", "))
 		}
+		if adp, ok := s.reg.Get(targetID); ok {
+			return adp, nil
+		}
+		return nil, fmt.Errorf("no adapter %q is registered for workspace %q — register an adapter seat or reassign the task", targetID, s.cfg.WorkspaceID)
+	}
+
+	// Only when no explicit assignee/preferred agent was set, pick a default seat.
+	if len(seats) > 0 {
+		return s.buildSeatAdapter(seats[0])
 	}
 	if gen, ok := s.reg.Get("mcp-generic"); ok {
-		return gen
+		return gen, nil
 	}
 	all := s.reg.All()
 	if len(all) > 0 {
-		return all[0]
+		return all[0], nil
 	}
-	return nil
+	return nil, fmt.Errorf("no adapters registered to run task %s", task.TaskID)
+}
+
+func (s *Supervisor) buildSeatAdapter(seat sqlite.WorkspaceAgent) (adapter.AgentAdapter, error) {
+	manifest := adapter.Manifest{
+		ID:                seat.AgentID,
+		DisplayName:       seat.DisplayName,
+		WakeMode:          adapter.WakeMode(seat.WakeMode),
+		DefaultTrustTier:  core.TrustTier(seat.TrustTier),
+		Capabilities:      seat.Capabilities,
+		SupportsWorktrees: seat.WakeMode == string(adapter.WakePushCLI) || seat.WakeMode == string(adapter.WakePushRPC),
+	}
+	if manifest.DisplayName == "" {
+		manifest.DisplayName = seat.AgentID
+	}
+	if manifest.DefaultTrustTier == "" {
+		manifest.DefaultTrustTier = core.TrustT0Untrusted
+	}
+
+	if seat.WebhookURL != "" || seat.WakeMode == string(adapter.WakePushWebhook) {
+		return adapters.NewWebhookAdapter(manifest, seat.WebhookURL), nil
+	}
+	if seat.WakeMode == string(adapter.WakePullMCPOnly) {
+		return adapters.NewPullSeatAdapter(manifest), nil
+	}
+	if seat.Command != "" {
+		return adapters.NewCustomCommandAdapter(manifest, seat.Command)
+	}
+	if base, ok := s.reg.Get(seat.Driver); ok {
+		return adapters.CloneWithSeat(base, seat.AgentID, seat.DisplayName), nil
+	}
+	if base, ok := s.reg.Get(seat.AgentID); ok {
+		return adapters.CloneWithSeat(base, seat.AgentID, seat.DisplayName), nil
+	}
+	return nil, fmt.Errorf("seat %q references unknown driver %q without a command or webhook_url", seat.AgentID, seat.Driver)
 }
 
 func (s *Supervisor) dispatchTask(ctx context.Context, task core.TaskSummary) error {
-	adp := s.resolveAdapter(task)
-	if adp == nil {
-		return fmt.Errorf("no adapters registered to run task %s", task.TaskID)
+	adp, err := s.resolveAdapter(ctx, task)
+	if err != nil {
+		target := task.AssignedAgent
+		if target == "" {
+			target = task.Contract.PreferredAgent
+		}
+		_ = s.store.RecordWakeupFailed(ctx, s.cfg.WorkspaceID, core.WakeupFailedPayload{
+			WakeupID:      core.NewID("wk"),
+			AgentID:       target,
+			TaskID:        task.TaskID,
+			Reason:        "seat_not_found",
+			OutputSummary: err.Error(),
+		})
+		_ = s.store.FailTask(ctx, s.cfg.WorkspaceID, task.TaskID, "system:supervisor", "seat_not_found", err.Error(), false, "")
+		return err
 	}
 	manifest := adp.Manifest()
 
@@ -426,6 +495,12 @@ func (s *Supervisor) dispatchTask(ctx context.Context, task core.TaskSummary) er
 	}
 	dispatchSeq := s.store.MaxSeq(ctx, s.cfg.WorkspaceID)
 
+	scopedToken := ""
+	if len(s.cfg.TaskTokenSecret) > 0 {
+		if tok, err := security.MintTaskToken(s.cfg.TaskTokenSecret, s.cfg.WorkspaceID, task.TaskID, manifest.ID, timeout+5*time.Minute); err == nil {
+			scopedToken = tok
+		}
+	}
 	payload := adapter.WakePayload{
 		WakeupID:         wakeupID,
 		WorkspaceID:      s.cfg.WorkspaceID,
@@ -434,7 +509,7 @@ func (s *Supervisor) dispatchTask(ctx context.Context, task core.TaskSummary) er
 		BriefArtifactRef: briefRef,
 		WorktreePath:     wtPath,
 		MCPURL:           s.cfg.MCPURL,
-		ScopedToken:      core.NewID("tok"),
+		ScopedToken:      scopedToken,
 		TimeoutMs:        timeout.Milliseconds(),
 	}
 

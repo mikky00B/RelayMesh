@@ -40,6 +40,7 @@ const (
 	EventTaskHandoffRequested = "task.handoff_requested"
 	EventTaskCompleted        = "task.completed"
 	EventTaskFailed           = "task.failed"
+	EventTaskCancelled        = "task.cancelled"
 	EventTaskForked           = "task.forked"
 	EventTaskSpendRecorded    = "task.spend_recorded"
 
@@ -178,6 +179,21 @@ type TaskStartedPayload struct {
 	WorktreePath string `json:"worktree_path,omitempty"`
 	BaseCommit   string `json:"base_commit,omitempty"`
 	Attempt      int    `json:"attempt"`
+}
+
+// TaskAssignedPayload is the payload for task.assigned.
+type TaskAssignedPayload struct {
+	TaskID        string `json:"task_id"`
+	AgentID       string `json:"agent_id"`
+	PreviousAgent string `json:"previous_agent,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Requeue       bool   `json:"requeue,omitempty"`
+}
+
+// TaskCancelledPayload is the payload for task.cancelled.
+type TaskCancelledPayload struct {
+	TaskID string `json:"task_id"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // TaskHandoffRequestedPayload is the payload for task.handoff_requested.

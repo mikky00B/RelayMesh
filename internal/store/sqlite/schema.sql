@@ -189,6 +189,8 @@ CREATE TABLE IF NOT EXISTS workspace_agents (
   trust_tier        TEXT NOT NULL,
   role_prompt       TEXT NOT NULL DEFAULT '',
   capabilities_json TEXT NOT NULL DEFAULT '[]',
+  command           TEXT NOT NULL DEFAULT '',
+  webhook_url       TEXT NOT NULL DEFAULT '',
   created_at        TEXT NOT NULL,
   PRIMARY KEY (workspace_id, agent_id)
 );
@@ -198,7 +200,8 @@ CREATE TABLE IF NOT EXISTS user_devices (
   owner_user_id TEXT NOT NULL,
   pubkey_b64    TEXT NOT NULL,
   label         TEXT NOT NULL DEFAULT '',
-  created_at    TEXT NOT NULL
+  created_at    TEXT NOT NULL,
+  last_used_at  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_user_devices_owner ON user_devices (owner_user_id);
@@ -236,3 +239,17 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens (client_id);
+
+CREATE TABLE IF NOT EXISTS queued_briefs (
+  brief_id       TEXT PRIMARY KEY,
+  workspace_id   TEXT NOT NULL,
+  task_id        TEXT NOT NULL,
+  agent_id       TEXT NOT NULL,
+  prompt_stub    TEXT NOT NULL,
+  brief_markdown TEXT NOT NULL DEFAULT '',
+  created_at     TEXT NOT NULL,
+  acked          INTEGER NOT NULL DEFAULT 0,
+  acked_at       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_queued_briefs_agent ON queued_briefs (agent_id, acked);

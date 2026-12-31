@@ -202,11 +202,26 @@ func applyProjectionTx(ctx context.Context, tx pgx.Tx, env core.EventEnvelope) e
 		return err
 
 	case core.EventTaskAssigned:
-		var p struct {
-			TaskID  string `json:"task_id"`
-			AgentID string `json:"agent_id"`
-		}
+		var p core.TaskAssignedPayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		if p.Requeue {
+			_, err := tx.Exec(ctx, `
+				UPDATE tasks_view
+				SET state = $1,
+				    assigned_agent = $2,
+				    wake_status = '',
+				    wake_run_ref = '',
+				    wake_started_at = NULL,
+				    wake_ended_at = NULL,
+				    wake_duration_ms = 0,
+				    wake_error = '',
+				    wake_summary = '',
+				    updated_seq = $3
+				WHERE task_id = $4 AND workspace_id = $5`,
+				core.TaskStateQueued, nullStr(p.AgentID), env.Seq, p.TaskID, env.WorkspaceID,
+			)
 			return err
 		}
 		_, err := tx.Exec(ctx, `
@@ -214,6 +229,21 @@ func applyProjectionTx(ctx context.Context, tx pgx.Tx, env core.EventEnvelope) e
 			SET assigned_agent = $1, updated_seq = $2
 			WHERE task_id = $3 AND workspace_id = $4`,
 			nullStr(p.AgentID), env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventTaskCancelled:
+		var p core.TaskCancelledPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tasks_view
+			SET state = $1,
+			    wake_summary = CASE WHEN $2 != '' THEN $2 ELSE wake_summary END,
+			    updated_seq = $3
+			WHERE task_id = $4 AND workspace_id = $5`,
+			core.TaskStateCancelled, p.Reason, env.Seq, p.TaskID, env.WorkspaceID,
 		)
 		return err
 

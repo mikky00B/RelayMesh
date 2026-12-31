@@ -98,6 +98,14 @@ func Open(dbPath, nodeID string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate oauth_tokens columns: %w", err)
 	}
+	if err := ensureWorkspaceAgentColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate workspace_agents columns: %w", err)
+	}
+	if err := ensureUserDeviceColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate user_devices columns: %w", err)
+	}
 
 	return &Store{
 		db:    db,
@@ -106,7 +114,26 @@ func Open(dbPath, nodeID string) (*Store, error) {
 }
 
 func ensureOAuthTokenColumns(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(oauth_tokens)`)
+	return ensureTableColumns(db, "oauth_tokens", map[string]string{
+		"workspace_id": `ALTER TABLE oauth_tokens ADD COLUMN workspace_id TEXT NOT NULL DEFAULT ''`,
+	})
+}
+
+func ensureWorkspaceAgentColumns(db *sql.DB) error {
+	return ensureTableColumns(db, "workspace_agents", map[string]string{
+		"command":     `ALTER TABLE workspace_agents ADD COLUMN command TEXT NOT NULL DEFAULT ''`,
+		"webhook_url": `ALTER TABLE workspace_agents ADD COLUMN webhook_url TEXT NOT NULL DEFAULT ''`,
+	})
+}
+
+func ensureUserDeviceColumns(db *sql.DB) error {
+	return ensureTableColumns(db, "user_devices", map[string]string{
+		"last_used_at": `ALTER TABLE user_devices ADD COLUMN last_used_at TEXT NOT NULL DEFAULT ''`,
+	})
+}
+
+func ensureTableColumns(db *sql.DB, table string, migrations map[string]string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err
 	}
@@ -126,8 +153,11 @@ func ensureOAuthTokenColumns(db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if !existing["workspace_id"] {
-		if _, err := db.Exec(`ALTER TABLE oauth_tokens ADD COLUMN workspace_id TEXT NOT NULL DEFAULT ''`); err != nil {
+	for col, stmt := range migrations {
+		if existing[col] {
+			continue
+		}
+		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
 	}
@@ -313,6 +343,81 @@ func applyProjectionTx(ctx context.Context, tx *sql.Tx, env core.EventEnvelope) 
 			p.TaskID, env.WorkspaceID, p.Title, core.TaskStateQueued, nullStr(p.Contract.PreferredAgent),
 			string(depsJSON), string(contractJSON), boolToInt(env.Taint.Tainted), string(sourcesJSON),
 			nullStr(p.Contract.Branch), env.Seq,
+		)
+		return err
+
+	case core.EventTaskAssigned:
+		var p core.TaskAssignedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		var contractRaw string
+		_ = tx.QueryRowContext(ctx, `SELECT contract_json FROM tasks_view WHERE task_id = ? AND workspace_id = ?`, p.TaskID, env.WorkspaceID).Scan(&contractRaw)
+		if contractRaw != "" && p.AgentID != "" {
+			var contract core.HandoffContract
+			if json.Unmarshal([]byte(contractRaw), &contract) == nil {
+				contract.PreferredAgent = p.AgentID
+				if updatedJSON, err := json.Marshal(contract); err == nil {
+					contractRaw = string(updatedJSON)
+				}
+			}
+		}
+		if p.Requeue {
+			if contractRaw != "" {
+				_, err := tx.ExecContext(ctx, `
+					UPDATE tasks_view
+					SET state = ?,
+					    assigned_agent = ?,
+					    contract_json = ?,
+					    wake_status = '',
+					    wake_run_ref = '',
+					    wake_duration_ms = 0,
+					    wake_summary = '',
+					    updated_seq = ?
+					WHERE task_id = ? AND workspace_id = ?`,
+					core.TaskStateQueued, nullStr(p.AgentID), contractRaw, env.Seq, p.TaskID, env.WorkspaceID,
+				)
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `
+				UPDATE tasks_view
+				SET state = ?,
+				    assigned_agent = ?,
+				    wake_status = '',
+				    wake_run_ref = '',
+				    wake_duration_ms = 0,
+				    wake_summary = '',
+				    updated_seq = ?
+				WHERE task_id = ? AND workspace_id = ?`,
+				core.TaskStateQueued, nullStr(p.AgentID), env.Seq, p.TaskID, env.WorkspaceID,
+			)
+			return err
+		}
+		if contractRaw != "" {
+			_, err := tx.ExecContext(ctx, `
+				UPDATE tasks_view SET assigned_agent = ?, contract_json = ?, updated_seq = ? WHERE task_id = ? AND workspace_id = ?`,
+				nullStr(p.AgentID), contractRaw, env.Seq, p.TaskID, env.WorkspaceID,
+			)
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks_view SET assigned_agent = ?, updated_seq = ? WHERE task_id = ? AND workspace_id = ?`,
+			nullStr(p.AgentID), env.Seq, p.TaskID, env.WorkspaceID,
+		)
+		return err
+
+	case core.EventTaskCancelled:
+		var p core.TaskCancelledPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks_view
+			SET state = ?,
+			    wake_summary = CASE WHEN ? != '' THEN ? ELSE wake_summary END,
+			    updated_seq = ?
+			WHERE task_id = ? AND workspace_id = ?`,
+			core.TaskStateCancelled, p.Reason, p.Reason, env.Seq, p.TaskID, env.WorkspaceID,
 		)
 		return err
 
@@ -2098,6 +2203,132 @@ func (s *Store) RequeueTask(ctx context.Context, workspaceID, taskID, actorID, r
 		return core.EventEnvelope{}, err
 	}
 	return env, nil
+}
+
+// ReassignTask assigns a non-terminal task to newAgentID, validating that the seat exists when
+// the workspace has configured seats, and requeues the task so the supervisor dispatches it.
+func (s *Store) ReassignTask(ctx context.Context, workspaceID, taskID, newAgentID, actorID, reason string) (core.EventEnvelope, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	newAgentID = strings.ToLower(strings.TrimSpace(newAgentID))
+	if newAgentID == "" {
+		return core.EventEnvelope{}, errors.New("agent_id is required")
+	}
+	task, err := s.GetTask(ctx, workspaceID, taskID)
+	if err != nil {
+		return core.EventEnvelope{}, fmt.Errorf("task %q not found", taskID)
+	}
+	if task.State == core.TaskStateCompleted || task.State == core.TaskStateCancelled {
+		return core.EventEnvelope{}, fmt.Errorf("task %q cannot be reassigned from state %q", taskID, task.State)
+	}
+	if err := s.ValidateSeatExists(ctx, workspaceID, newAgentID); err != nil {
+		return core.EventEnvelope{}, err
+	}
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "human:ui"
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = fmt.Sprintf("reassigned to %s", newAgentID)
+	}
+	s.releaseTaskLeaseBestEffort(ctx, workspaceID, taskID, "reassigned")
+
+	payload, _ := json.Marshal(core.TaskAssignedPayload{
+		TaskID:        taskID,
+		AgentID:       newAgentID,
+		PreviousAgent: task.AssignedAgent,
+		Reason:        reason,
+		Requeue:       true,
+	})
+	return s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		TaskID:      taskID,
+		Actor:       core.Actor{Kind: core.ActorHuman, ID: actorID, TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventTaskAssigned,
+		Payload:     payload,
+	})
+}
+
+// CancelTask cancels a non-terminal task and releases any active task lease.
+func (s *Store) CancelTask(ctx context.Context, workspaceID, taskID, actorID, reason string) (core.EventEnvelope, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	task, err := s.GetTask(ctx, workspaceID, taskID)
+	if err != nil {
+		return core.EventEnvelope{}, fmt.Errorf("task %q not found", taskID)
+	}
+	if task.State == core.TaskStateCompleted || task.State == core.TaskStateCancelled {
+		return core.EventEnvelope{}, fmt.Errorf("task %q is already %s", taskID, task.State)
+	}
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "human:ui"
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "cancelled from Mission Control"
+	}
+	payload, _ := json.Marshal(core.TaskCancelledPayload{
+		TaskID: taskID,
+		Reason: reason,
+	})
+	env, err := s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		TaskID:      taskID,
+		Actor:       core.Actor{Kind: core.ActorHuman, ID: actorID, TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventTaskCancelled,
+		Payload:     payload,
+	})
+	if err != nil {
+		return core.EventEnvelope{}, err
+	}
+	s.releaseTaskLeaseBestEffort(ctx, workspaceID, taskID, "cancelled")
+	return env, nil
+}
+
+// NudgeTask resets wake status and requeues a non-terminal task so the supervisor re-dispatches its seat.
+func (s *Store) NudgeTask(ctx context.Context, workspaceID, taskID, actorID, reason string) (core.EventEnvelope, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	task, err := s.GetTask(ctx, workspaceID, taskID)
+	if err != nil {
+		return core.EventEnvelope{}, fmt.Errorf("task %q not found", taskID)
+	}
+	if task.State == core.TaskStateCompleted || task.State == core.TaskStateCancelled {
+		return core.EventEnvelope{}, fmt.Errorf("task %q cannot be nudged from state %q", taskID, task.State)
+	}
+	target := task.AssignedAgent
+	if target == "" {
+		target = task.Contract.PreferredAgent
+	}
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "human:ui"
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "manual nudge"
+	}
+	s.releaseTaskLeaseBestEffort(ctx, workspaceID, taskID, "nudged")
+
+	payload, _ := json.Marshal(core.TaskAssignedPayload{
+		TaskID:        taskID,
+		AgentID:       target,
+		PreviousAgent: task.AssignedAgent,
+		Reason:        reason,
+		Requeue:       true,
+	})
+	return s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		TaskID:      taskID,
+		Actor:       core.Actor{Kind: core.ActorHuman, ID: actorID, TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventTaskAssigned,
+		Payload:     payload,
+	})
 }
 
 // FailTask emits task.failed (or requeues if retryable), validates task existence,

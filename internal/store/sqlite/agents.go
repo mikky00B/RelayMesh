@@ -27,6 +27,8 @@ type WorkspaceAgent struct {
 	TrustTier    string   `json:"trust_tier"`
 	RolePrompt   string   `json:"role_prompt"`
 	Capabilities []string `json:"capabilities"`
+	Command      string   `json:"command,omitempty"`
+	WebhookURL   string   `json:"webhook_url,omitempty"`
 	CreatedAt    string   `json:"created_at"`
 }
 
@@ -37,6 +39,7 @@ type UserDevice struct {
 	PubkeyB64   string `json:"pubkey_b64"`
 	Label       string `json:"label"`
 	CreatedAt   string `json:"created_at"`
+	LastUsedAt  string `json:"last_used_at,omitempty"`
 }
 
 // WorkspaceToken represents a scoped bearer token for remote Streamable HTTP MCP clients.
@@ -59,6 +62,8 @@ func (s *Store) UpsertWorkspaceAgent(ctx context.Context, a WorkspaceAgent) (Wor
 	a.WakeMode = strings.TrimSpace(a.WakeMode)
 	a.TrustTier = strings.TrimSpace(a.TrustTier)
 	a.RolePrompt = strings.TrimSpace(a.RolePrompt)
+	a.Command = strings.TrimSpace(a.Command)
+	a.WebhookURL = strings.TrimSpace(a.WebhookURL)
 
 	if a.WorkspaceID == "" {
 		a.WorkspaceID = "default"
@@ -91,16 +96,18 @@ func (s *Store) UpsertWorkspaceAgent(ctx context.Context, a WorkspaceAgent) (Wor
 
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO workspace_agents (
-			workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, command, webhook_url, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(workspace_id, agent_id) DO UPDATE SET
 			display_name = excluded.display_name,
 			driver = excluded.driver,
 			wake_mode = excluded.wake_mode,
 			trust_tier = excluded.trust_tier,
 			role_prompt = excluded.role_prompt,
-			capabilities_json = excluded.capabilities_json`,
-		a.WorkspaceID, a.AgentID, a.DisplayName, a.Driver, a.WakeMode, a.TrustTier, a.RolePrompt, string(capsJSON), a.CreatedAt,
+			capabilities_json = excluded.capabilities_json,
+			command = excluded.command,
+			webhook_url = excluded.webhook_url`,
+		a.WorkspaceID, a.AgentID, a.DisplayName, a.Driver, a.WakeMode, a.TrustTier, a.RolePrompt, string(capsJSON), a.Command, a.WebhookURL, a.CreatedAt,
 	)
 	if err != nil {
 		return WorkspaceAgent{}, fmt.Errorf("upsert workspace agent: %w", err)
@@ -114,7 +121,7 @@ func (s *Store) ListWorkspaceAgents(ctx context.Context, workspaceID string) ([]
 		workspaceID = "default"
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, created_at
+		SELECT workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, COALESCE(command, ''), COALESCE(webhook_url, ''), created_at
 		FROM workspace_agents
 		WHERE workspace_id = ?
 		ORDER BY created_at ASC, agent_id ASC`, workspaceID)
@@ -127,7 +134,7 @@ func (s *Store) ListWorkspaceAgents(ctx context.Context, workspaceID string) ([]
 	for rows.Next() {
 		var a WorkspaceAgent
 		var capsJSON string
-		if err := rows.Scan(&a.WorkspaceID, &a.AgentID, &a.DisplayName, &a.Driver, &a.WakeMode, &a.TrustTier, &a.RolePrompt, &capsJSON, &a.CreatedAt); err != nil {
+		if err := rows.Scan(&a.WorkspaceID, &a.AgentID, &a.DisplayName, &a.Driver, &a.WakeMode, &a.TrustTier, &a.RolePrompt, &capsJSON, &a.Command, &a.WebhookURL, &a.CreatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(capsJSON), &a.Capabilities)
@@ -137,6 +144,59 @@ func (s *Store) ListWorkspaceAgents(ctx context.Context, workspaceID string) ([]
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// GetWorkspaceAgent returns a single configured seat if present.
+func (s *Store) GetWorkspaceAgent(ctx context.Context, workspaceID, agentID string) (WorkspaceAgent, bool, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	agentID = strings.ToLower(strings.TrimSpace(agentID))
+	var a WorkspaceAgent
+	var capsJSON string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, COALESCE(command, ''), COALESCE(webhook_url, ''), created_at
+		FROM workspace_agents
+		WHERE workspace_id = ? AND agent_id = ?`, workspaceID, agentID,
+	).Scan(&a.WorkspaceID, &a.AgentID, &a.DisplayName, &a.Driver, &a.WakeMode, &a.TrustTier, &a.RolePrompt, &capsJSON, &a.Command, &a.WebhookURL, &a.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkspaceAgent{}, false, nil
+	}
+	if err != nil {
+		return WorkspaceAgent{}, false, err
+	}
+	_ = json.Unmarshal([]byte(capsJSON), &a.Capabilities)
+	if a.Capabilities == nil {
+		a.Capabilities = []string{}
+	}
+	return a, true, nil
+}
+
+// ValidateSeatExists fails loudly when a workspace has configured seats and agentID is not one of them.
+// Workspaces with zero configured seats remain backward-compatible.
+func (s *Store) ValidateSeatExists(ctx context.Context, workspaceID, agentID string) error {
+	target := strings.ToLower(strings.TrimSpace(agentID))
+	if target == "" {
+		return nil
+	}
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	seats, err := s.ListWorkspaceAgents(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	if len(seats) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(seats))
+	for _, seat := range seats {
+		if seat.AgentID == target {
+			return nil
+		}
+		names = append(names, seat.AgentID)
+	}
+	return fmt.Errorf("no seat %q exists in workspace %q (configured seats: %s) — add it in Agents & Connect or pick an existing seat", target, workspaceID, strings.Join(names, ", "))
 }
 
 // DeleteWorkspaceAgent removes agentID from workspaceID.
@@ -211,7 +271,7 @@ func (s *Store) UpsertUserDevice(ctx context.Context, ownerUserID, deviceID, pub
 // ListUserDevices returns all devices registered by ownerUserID.
 func (s *Store) ListUserDevices(ctx context.Context, ownerUserID string) ([]UserDevice, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT device_id, owner_user_id, pubkey_b64, label, created_at
+		SELECT device_id, owner_user_id, pubkey_b64, label, created_at, COALESCE(last_used_at, '')
 		FROM user_devices
 		WHERE owner_user_id = ?
 		ORDER BY created_at DESC`, ownerUserID)
@@ -223,7 +283,7 @@ func (s *Store) ListUserDevices(ctx context.Context, ownerUserID string) ([]User
 	out := make([]UserDevice, 0)
 	for rows.Next() {
 		var d UserDevice
-		if err := rows.Scan(&d.DeviceID, &d.OwnerUserID, &d.PubkeyB64, &d.Label, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.DeviceID, &d.OwnerUserID, &d.PubkeyB64, &d.Label, &d.CreatedAt, &d.LastUsedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -244,7 +304,7 @@ func (s *Store) DeleteUserDevice(ctx context.Context, ownerUserID, deviceID stri
 	return nil
 }
 
-// LookupDevicePublicKey looks up a registered Ed25519 public key for deviceID.
+// LookupDevicePublicKey looks up a registered Ed25519 public key for deviceID and stamps last_used_at.
 func (s *Store) LookupDevicePublicKey(ctx context.Context, deviceID string) (ed25519.PublicKey, bool) {
 	var pubB64 string
 	err := s.db.QueryRowContext(ctx, `SELECT pubkey_b64 FROM user_devices WHERE device_id = ?`, deviceID).Scan(&pubB64)
@@ -255,6 +315,7 @@ func (s *Store) LookupDevicePublicKey(ctx context.Context, deviceID string) (ed2
 	if err != nil || len(raw) != ed25519.PublicKeySize {
 		return nil, false
 	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE user_devices SET last_used_at = ? WHERE device_id = ?`, time.Now().UTC().Format(time.RFC3339Nano), deviceID)
 	return ed25519.PublicKey(raw), true
 }
 

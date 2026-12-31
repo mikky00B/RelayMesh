@@ -20,6 +20,7 @@ const (
 	WakePushRPC     WakeMode = "push_rpc"
 	WakePushCLI     WakeMode = "push_cli"
 	WakePushA2A     WakeMode = "push_a2a"
+	WakePushWebhook WakeMode = "push_webhook"
 	WakePullMCPOnly WakeMode = "pull_mcp_only"
 )
 

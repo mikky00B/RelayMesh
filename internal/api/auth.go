@@ -42,6 +42,7 @@ type Config struct {
 	PublicURL     string
 	AdminEmail    string
 	Mailer        mailpkg.Mailer
+	OnNudge       func(workspaceID, taskID string)
 }
 
 type sessionClaims struct {
