@@ -148,6 +148,7 @@ func main() {
 			if secretSource != "" {
 				authSecretBytes = []byte(secretSource)
 			}
+			var hub *syncpkg.Hub
 			apiHandler := api.NewWithConfig(uiStore, adapters.DefaultRegistry(), api.Config{
 				AuthPassword:  uiPassword,
 				AuthSecret:    authSecretBytes,
@@ -156,6 +157,22 @@ func main() {
 				PublicURL:     publicURL,
 				AdminEmail:    adminEmail,
 				Mailer:        mailer,
+				LookupDaemons: func(workspaceID string) []api.DaemonPresenceInfo {
+					if hub == nil {
+						return nil
+					}
+					list := hub.OnlineDaemons(workspaceID)
+					out := make([]api.DaemonPresenceInfo, 0, len(list))
+					for _, d := range list {
+						out = append(out, api.DaemonPresenceInfo{
+							DeviceID:   d.DeviceID,
+							Workspaces: d.Workspaces,
+							LastSeenAt: d.LastSeenAt.UTC().Format(time.RFC3339),
+							Online:     d.Online,
+						})
+					}
+					return out
+				},
 			})
 
 			mcpSrv := mcpserver.NewWithOptions(uiStore, mcpserver.Options{
@@ -208,8 +225,14 @@ func main() {
 			briefs := notify.NewPersistentBriefQueue(uiStore)
 			deviceKeys := parseDevicePubKeys(devicePubkeysRaw)
 
-			hub := syncpkg.NewHub(store, syncpkg.HubConfig{
+			hub = syncpkg.NewHub(store, syncpkg.HubConfig{
 				AllowUnverified: allowDevSync,
+				ListDeviceWorkspaces: func(lCtx context.Context, deviceID string) ([]string, error) {
+					if uiStore == nil {
+						return nil, nil
+					}
+					return uiStore.ListDeviceWorkspaces(lCtx, deviceID)
+				},
 				LookupDeviceKey: func(deviceID string) (ed25519.PublicKey, bool) {
 					if k, ok := deviceKeys[deviceID]; ok {
 						return k, true
@@ -282,8 +305,12 @@ func main() {
 								Severity:    "info",
 								Summary:     fmt.Sprintf("Pull-only brief queued for %s", p.AgentID),
 								PromptStub:  qb.PromptStub,
-								ActionURL:   strings.TrimRight(publicURL, "/") + "/v1/briefs/" + p.AgentID,
+								ActionURL:   strings.TrimRight(publicURL, "/") + "/app?workspace=" + env.WorkspaceID,
 							})
+						}
+					default:
+						if env.WorkspaceID != "demo" {
+							dispatchActivityNotifications(evCtx, uiStore, notifier, mailer, adminEmail, publicURL, env)
 						}
 					}
 				},
@@ -434,6 +461,129 @@ func main() {
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+func dispatchActivityNotifications(
+	ctx context.Context,
+	uiStore *sqlite.Store,
+	notifier notify.Notifier,
+	mailer mail.Mailer,
+	adminEmail, publicURL string,
+	env core.EventEnvelope,
+) {
+	actionURL := strings.TrimRight(publicURL, "/") + "/app?workspace=" + env.WorkspaceID
+	sendEmail := func(alert mail.ActivityAlert) {
+		if mailer == nil || uiStore == nil {
+			return
+		}
+		toEmail, _ := uiStore.WorkspaceOwnerEmail(ctx, env.WorkspaceID)
+		if toEmail == "" {
+			toEmail = adminEmail
+		}
+		if toEmail == "" {
+			return
+		}
+		go func() {
+			mailCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := mailer.SendActivityAlert(mailCtx, toEmail, alert); err != nil {
+				slog.Warn("failed to send activity alert email", "kind", alert.Kind, "workspace", alert.WorkspaceID, "err", err)
+			}
+		}()
+	}
+	sendWebhook := func(alert notify.Alert) {
+		if notifier == nil {
+			return
+		}
+		go func() {
+			nCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = notifier.Notify(nCtx, alert)
+		}()
+	}
+
+	switch env.Type {
+	case core.EventTaskCreated:
+		var p core.TaskCreatedPayload
+		if json.Unmarshal(env.Payload, &p) != nil || p.Contract.PreferredAgent == "" || uiStore == nil {
+			return
+		}
+		seat, ok, err := uiStore.GetWorkspaceAgent(ctx, env.WorkspaceID, p.Contract.PreferredAgent)
+		if err != nil || !ok || seat.WakeMode != "pull_mcp_only" {
+			return
+		}
+		summary := fmt.Sprintf("Task %q assigned to pull-only seat %s (checks when opened).", p.Title, seat.AgentID)
+		sendWebhook(notify.Alert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: seat.AgentID,
+			Severity: "info", Summary: summary, ActionURL: actionURL,
+		})
+		sendEmail(mail.ActivityAlert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: seat.AgentID,
+			Title: "New task for pull-only seat", Summary: summary, ActionURL: actionURL,
+		})
+	case core.EventTaskAssigned:
+		var p core.TaskAssignedPayload
+		if json.Unmarshal(env.Payload, &p) != nil || p.AgentID == "" || uiStore == nil {
+			return
+		}
+		seat, ok, err := uiStore.GetWorkspaceAgent(ctx, env.WorkspaceID, p.AgentID)
+		if err != nil || !ok || seat.WakeMode != "pull_mcp_only" {
+			return
+		}
+		summary := fmt.Sprintf("Task %s assigned to pull-only seat %s.", p.TaskID, seat.AgentID)
+		sendWebhook(notify.Alert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: seat.AgentID,
+			Severity: "info", Summary: summary, ActionURL: actionURL,
+		})
+		sendEmail(mail.ActivityAlert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: seat.AgentID,
+			Title: "Task assigned to pull-only seat", Summary: summary, ActionURL: actionURL,
+		})
+	case core.EventMessagePosted:
+		if env.Actor.Kind != core.ActorAgent {
+			return
+		}
+		var p core.MessagePostedPayload
+		if json.Unmarshal(env.Payload, &p) != nil {
+			return
+		}
+		summary := p.Body
+		if len(summary) > 180 {
+			summary = summary[:177] + "..."
+		}
+		sendWebhook(notify.Alert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: env.Actor.ID,
+			Severity: "info", Summary: fmt.Sprintf("Reply from %s: %s", env.Actor.ID, summary), ActionURL: actionURL,
+		})
+	case core.EventTaskCompleted:
+		var p core.TaskCompletedPayload
+		if json.Unmarshal(env.Payload, &p) != nil {
+			return
+		}
+		summary := fmt.Sprintf("Task %s completed by %s: %s", p.TaskID, env.Actor.ID, p.Summary)
+		sendWebhook(notify.Alert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: env.Actor.ID,
+			Severity: "info", Summary: summary, ActionURL: actionURL,
+		})
+		sendEmail(mail.ActivityAlert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: env.Actor.ID,
+			Title: "Task completed", Summary: summary, ActionURL: actionURL,
+		})
+	case core.EventTaskFailed:
+		var p core.TaskFailedPayload
+		if json.Unmarshal(env.Payload, &p) != nil || p.Retryable {
+			return
+		}
+		summary := fmt.Sprintf("Task %s failed (%s): %s", p.TaskID, p.ErrorCode, p.Message)
+		sendWebhook(notify.Alert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: p.AgentID,
+			Severity: "warning", Summary: summary, ActionURL: actionURL,
+		})
+		sendEmail(mail.ActivityAlert{
+			Kind: env.Type, WorkspaceID: env.WorkspaceID, TaskID: p.TaskID, AgentID: p.AgentID,
+			Title: "Task failed", Summary: summary, ActionURL: actionURL,
+		})
 	}
 }
 

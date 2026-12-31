@@ -26,10 +26,22 @@ type GateAlert struct {
 	ActionURL   string
 }
 
-// Mailer abstracts transactional email delivery for auth and gate alerts.
+// ActivityAlert carries context for generic task/reply/completion notification emails.
+type ActivityAlert struct {
+	Kind        string
+	WorkspaceID string
+	TaskID      string
+	AgentID     string
+	Title       string
+	Summary     string
+	ActionURL   string
+}
+
+// Mailer abstracts transactional email delivery for auth, gate alerts, and board activity.
 type Mailer interface {
 	SendAuthCode(ctx context.Context, toEmail, code, magicURL string, ttl time.Duration) error
 	SendGateAlert(ctx context.Context, toEmail string, alert GateAlert) error
+	SendActivityAlert(ctx context.Context, toEmail string, alert ActivityAlert) error
 }
 
 // ResendMailer sends transactional emails via the Resend HTTP API using Go stdlib.
@@ -234,6 +246,47 @@ func (m *ResendMailer) SendGateAlert(ctx context.Context, toEmail string, alert 
 </body>
 </html>`, escReason, escSeverity, escWS, escSummary, escTask, escGate, escURL)
 
+	return m.send(ctx, resendRequest{
+		From:    m.From,
+		To:      []string{toEmail},
+		Subject: subject,
+		HTML:    htmlBody,
+		Text:    textBody,
+	})
+}
+
+// SendActivityAlert sends a generic email notification for task assignment (including pull-only seats),
+// task completion, or task failure.
+func (m *ResendMailer) SendActivityAlert(ctx context.Context, toEmail string, alert ActivityAlert) error {
+	title := strings.TrimSpace(alert.Title)
+	if title == "" {
+		title = alert.Kind
+	}
+	subject := fmt.Sprintf("[RelayMesh] %s — %s", title, alert.WorkspaceID)
+	textBody := fmt.Sprintf("%s\n\nWorkspace: %s\nTask: %s\nSeat: %s\n\n%s\n\nOpen: %s\n",
+		title, alert.WorkspaceID, alert.TaskID, alert.AgentID, alert.Summary, alert.ActionURL)
+	esc := html.EscapeString
+	seatHTML := ""
+	if alert.AgentID != "" {
+		seatHTML = " · Seat: <code>" + esc(alert.AgentID) + "</code>"
+	}
+	htmlBody := fmt.Sprintf(`<!doctype html>
+<html>
+<body style="background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:24px;">
+  <div style="max-width:520px;margin:0 auto;background:#111114;border:1px solid #27272a;border-radius:12px;padding:24px;">
+    <div style="font-size:12px;color:#10b981;font-weight:600;margin-bottom:8px;">RelayMesh · %s</div>
+    <h1 style="font-size:17px;margin:0 0 10px;color:#fafafa;">%s</h1>
+    <p style="font-size:13px;color:#d4d4d8;line-height:1.5;margin:0 0 16px;">%s</p>
+    <div style="font-size:12px;color:#a1a1aa;margin-bottom:18px;">
+      Workspace: <code>%s</code> · Task: <code>%s</code>%s
+    </div>
+    <a href="%s" style="display:inline-block;background:#10b981;color:#09090b;font-weight:600;font-size:13px;text-decoration:none;padding:10px 16px;border-radius:8px;">Open Workspace</a>
+  </div>
+</body>
+</html>`,
+		esc(alert.Kind), esc(title), esc(alert.Summary),
+		esc(alert.WorkspaceID), esc(alert.TaskID), seatHTML, esc(alert.ActionURL),
+	)
 	return m.send(ctx, resendRequest{
 		From:    m.From,
 		To:      []string{toEmail},

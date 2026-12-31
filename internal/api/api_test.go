@@ -190,6 +190,10 @@ func (m *mockMailer) SendGateAlert(_ context.Context, _ string, _ mail.GateAlert
 	return nil
 }
 
+func (m *mockMailer) SendActivityAlert(_ context.Context, _ string, _ mail.ActivityAlert) error {
+	return nil
+}
+
 func TestEmailOTPMagicLinkAndMultiUserIsolation(t *testing.T) {
 	store, err := sqlite.Open(filepath.Join(t.TempDir(), "multi.db"), "multi-test")
 	if err != nil {

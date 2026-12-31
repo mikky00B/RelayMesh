@@ -22,9 +22,9 @@ const (
 	ChannelWebhook  ChannelKind = "webhook"
 )
 
-// Alert describes a Human Gate or pull-only brief escalation notification.
+// Alert describes a Human Gate, pull-only brief, or board activity notification.
 type Alert struct {
-	Kind        string `json:"kind"` // gate.triggered | wakeup.fallback_to_human
+	Kind        string `json:"kind"` // gate.triggered | wakeup.fallback_to_human | task.created | task.assigned | message.posted | task.completed | task.failed
 	WorkspaceID string `json:"workspace_id"`
 	TaskID      string `json:"task_id,omitempty"`
 	GateID      string `json:"gate_id,omitempty"`

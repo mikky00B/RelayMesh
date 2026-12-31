@@ -53,8 +53,9 @@ const (
 	// Blackboard & Living Artifacts
 	EventArtifactCreated = "artifact.created"
 	EventArtifactPatched = "artifact.patched"
-	EventDecisionPinned  = "decision.pinned"
-	EventMessagePosted   = "message.posted"
+	EventDecisionPinned   = "decision.pinned"
+	EventDecisionUnpinned = "decision.unpinned"
+	EventMessagePosted    = "message.posted"
 
 	// Verification & Human Gates
 	EventVerificationStarted = "verification.started"
@@ -254,6 +255,11 @@ type DecisionPinnedPayload struct {
 	Statement    string `json:"statement"`
 	Rationale    string `json:"rationale,omitempty"`
 	SupersedesID string `json:"supersedes_id,omitempty"`
+}
+
+// DecisionUnpinnedPayload is the payload for decision.unpinned.
+type DecisionUnpinnedPayload struct {
+	DecisionID string `json:"decision_id"`
 }
 
 // MessagePostedPayload is the payload for message.posted.

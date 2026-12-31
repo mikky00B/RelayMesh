@@ -763,9 +763,23 @@ func applyProjectionTx(ctx context.Context, tx *sql.Tx, env core.EventEnvelope) 
 		}
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO decisions_view (decision_id, workspace_id, scope, statement, rationale, supersedes_id, created_seq)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(decision_id) DO UPDATE SET
+				scope = excluded.scope,
+				statement = excluded.statement,
+				rationale = excluded.rationale,
+				supersedes_id = excluded.supersedes_id,
+				created_seq = excluded.created_seq`,
 			p.DecisionID, env.WorkspaceID, p.Scope, p.Statement, nullStr(p.Rationale), nullStr(p.SupersedesID), env.Seq,
 		)
+		return err
+
+	case core.EventDecisionUnpinned:
+		var p core.DecisionUnpinnedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM decisions_view WHERE decision_id = ? AND workspace_id = ?`, p.DecisionID, env.WorkspaceID)
 		return err
 
 	case core.EventMessagePosted:
@@ -2034,6 +2048,115 @@ func (s *Store) ListRunnableTasks(ctx context.Context, workspaceID string) ([]co
 		}
 	}
 	return runnable, nil
+}
+
+// DecisionSummary represents a pinned durable decision in decisions_view.
+type DecisionSummary struct {
+	DecisionID   string `json:"decision_id"`
+	Scope        string `json:"scope"`
+	Statement    string `json:"statement"`
+	Rationale    string `json:"rationale,omitempty"`
+	SupersedesID string `json:"supersedes_id,omitempty"`
+	Seq          int64  `json:"seq"`
+	TS           string `json:"ts,omitempty"`
+}
+
+// ListDecisions returns all active pinned decisions for workspaceID ordered newest first.
+func (s *Store) ListDecisions(ctx context.Context, workspaceID string) ([]DecisionSummary, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT d.decision_id, d.scope, d.statement, COALESCE(d.rationale, ''), COALESCE(d.supersedes_id, ''), d.created_seq, COALESCE(e.ts, '')
+		FROM decisions_view d
+		LEFT JOIN events e ON e.workspace_id = d.workspace_id AND e.seq = d.created_seq
+		WHERE d.workspace_id = ?
+		ORDER BY d.created_seq DESC`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]DecisionSummary, 0)
+	for rows.Next() {
+		var d DecisionSummary
+		if err := rows.Scan(&d.DecisionID, &d.Scope, &d.Statement, &d.Rationale, &d.SupersedesID, &d.Seq, &d.TS); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// PinDecision appends a decision.pinned event and returns the created DecisionSummary.
+func (s *Store) PinDecision(ctx context.Context, workspaceID, scope, statement, rationale, supersedesID, actorID string) (DecisionSummary, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	statement = strings.TrimSpace(statement)
+	if statement == "" {
+		return DecisionSummary{}, errors.New("statement is required")
+	}
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		scope = "workspace"
+	}
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "human:ui"
+	}
+	id := core.NewID("dec")
+	payload, _ := json.Marshal(core.DecisionPinnedPayload{
+		DecisionID:   id,
+		Scope:        scope,
+		Statement:    statement,
+		Rationale:    strings.TrimSpace(rationale),
+		SupersedesID: strings.TrimSpace(supersedesID),
+	})
+	env, err := s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		Actor:       core.Actor{Kind: core.ActorHuman, ID: actorID, TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventDecisionPinned,
+		Payload:     payload,
+	})
+	if err != nil {
+		return DecisionSummary{}, err
+	}
+	return DecisionSummary{
+		DecisionID:   id,
+		Scope:        scope,
+		Statement:    statement,
+		Rationale:    strings.TrimSpace(rationale),
+		SupersedesID: strings.TrimSpace(supersedesID),
+		Seq:          env.Seq,
+		TS:           env.TS,
+	}, nil
+}
+
+// UnpinDecision verifies decisionID exists in workspaceID and appends decision.unpinned.
+func (s *Store) UnpinDecision(ctx context.Context, workspaceID, decisionID, actorID string) error {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM decisions_view WHERE workspace_id = ? AND decision_id = ?`, workspaceID, decisionID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("decision %q not found", decisionID)
+		}
+		return err
+	}
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "human:ui"
+	}
+	payload, _ := json.Marshal(core.DecisionUnpinnedPayload{DecisionID: decisionID})
+	_, err := s.Append(ctx, core.EventEnvelope{
+		WorkspaceID: workspaceID,
+		Actor:       core.Actor{Kind: core.ActorHuman, ID: actorID, TrustTier: core.TrustT1Sandboxed},
+		Type:        core.EventDecisionUnpinned,
+		Payload:     payload,
+	})
+	return err
 }
 
 // TaskMessage represents a thread coordination message stored in messages_view.

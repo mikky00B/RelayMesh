@@ -642,9 +642,22 @@ func applyProjectionTx(ctx context.Context, tx pgx.Tx, env core.EventEnvelope) e
 		_, err := tx.Exec(ctx, `
 			INSERT INTO decisions_view (decision_id, workspace_id, scope, statement, rationale, supersedes_id, created_seq)
 			VALUES ($1,$2,$3,$4,$5,$6,$7)
-			ON CONFLICT (decision_id) DO NOTHING`,
+			ON CONFLICT (decision_id) DO UPDATE SET
+				scope = EXCLUDED.scope,
+				statement = EXCLUDED.statement,
+				rationale = EXCLUDED.rationale,
+				supersedes_id = EXCLUDED.supersedes_id,
+				created_seq = EXCLUDED.created_seq`,
 			p.DecisionID, env.WorkspaceID, p.Scope, p.Statement, nullStr(p.Rationale), nullStr(p.SupersedesID), env.Seq,
 		)
+		return err
+
+	case core.EventDecisionUnpinned:
+		var p core.DecisionUnpinnedPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM decisions_view WHERE decision_id = $1 AND workspace_id = $2`, p.DecisionID, env.WorkspaceID)
 		return err
 
 	case core.EventMessagePosted:

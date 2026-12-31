@@ -33,6 +33,14 @@ const (
 	codeRequestWindow  = 10 * time.Minute
 )
 
+// DaemonPresenceInfo summarizes a connected daemon serving a workspace for Mission Control.
+type DaemonPresenceInfo struct {
+	DeviceID   string   `json:"device_id"`
+	Workspaces []string `json:"workspaces"`
+	LastSeenAt string   `json:"last_seen_at"`
+	Online     bool     `json:"online"`
+}
+
 // Config controls authentication, email sign-in, and public read-only demo access.
 type Config struct {
 	AuthPassword  string
@@ -43,6 +51,7 @@ type Config struct {
 	AdminEmail    string
 	Mailer        mailpkg.Mailer
 	OnNudge       func(workspaceID, taskID string)
+	LookupDaemons func(workspaceID string) []DaemonPresenceInfo
 }
 
 type sessionClaims struct {

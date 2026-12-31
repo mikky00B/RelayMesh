@@ -89,12 +89,16 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/taint", h.handleTaint)
 	mux.HandleFunc("POST /api/v1/tasks", h.handleCreateTask)
 	mux.HandleFunc("GET /api/v1/tasks/{task_id}/messages", h.handleTaskMessages)
+	mux.HandleFunc("POST /api/v1/tasks/{task_id}/messages", h.handlePostTaskMessage)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/complete", h.handleCompleteTask)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/retry", h.handleRetryTask)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/reassign", h.handleReassignTask)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/cancel", h.handleCancelTask)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/nudge", h.handleNudgeTask)
 	mux.HandleFunc("POST /api/v1/tasks/{task_id}/fork", h.handleForkTask)
+	mux.HandleFunc("GET /api/v1/decisions", h.handleListDecisions)
+	mux.HandleFunc("POST /api/v1/decisions", h.handlePinDecision)
+	mux.HandleFunc("DELETE /api/v1/decisions/{decision_id}", h.handleUnpinDecision)
 	mux.HandleFunc("POST /api/v1/gates/{gate_id}/resolve", h.handleResolveGate)
 	mux.HandleFunc("GET /api/v1/stream", h.handleStream)
 }
@@ -413,6 +417,11 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 	resolvedGates, _ := h.store.ListGates(ctx, ws, "resolved")
 	events, _ := h.store.ListEventsSince(ctx, ws, 0, 200)
 	wsAgents, _ := h.store.ListWorkspaceAgents(ctx, ws)
+	decisions, _ := h.store.ListDecisions(ctx, ws)
+	daemons := make([]DaemonPresenceInfo, 0)
+	if h.cfg.LookupDaemons != nil {
+		daemons = h.cfg.LookupDaemons(ws)
+	}
 
 	manifests := make([]adapter.Manifest, 0)
 	if h.reg != nil {
@@ -431,6 +440,8 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"resolved_gates":   resolvedGates,
 		"adapters":         manifests,
 		"workspace_agents": wsAgents,
+		"decisions":        decisions,
+		"daemons":          daemons,
 		"events":           events,
 	})
 }
@@ -829,6 +840,158 @@ func (h *Handler) handleTaskMessages(w http.ResponseWriter, r *http.Request) {
 		"task_id":      taskID,
 		"messages":     msgs,
 	})
+}
+
+func (h *Handler) handlePostTaskMessage(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID   string `json:"workspace_id"`
+		Body          string `json:"body"`
+		AuthorID      string `json:"author_id"`
+		PinDecision   bool   `json:"pin_decision"`
+		DecisionScope string `json:"decision_scope"`
+		Rationale     string `json:"rationale"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("task_id"))
+	body := strings.TrimSpace(req.Body)
+	if taskID == "" || body == "" {
+		writeErr(w, http.StatusBadRequest, "task_id and body are required")
+		return
+	}
+	if _, err := h.store.GetTask(r.Context(), req.WorkspaceID, taskID); err != nil {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("task %q not found", taskID))
+		return
+	}
+	author := strings.TrimSpace(req.AuthorID)
+	if author == "" {
+		if p.Email != "" {
+			author = p.Email
+		} else {
+			author = "human:ui"
+		}
+	}
+	scope := strings.TrimSpace(req.DecisionScope)
+	if scope == "" {
+		scope = "task"
+	}
+	msgID, err := h.store.PostThread(r.Context(), sqlite.ThreadPostParams{
+		WorkspaceID:   req.WorkspaceID,
+		ThreadID:      "thread_" + taskID,
+		TaskID:        taskID,
+		AuthorID:      author,
+		TrustTier:     core.TrustT1Sandboxed,
+		Body:          body,
+		PinDecision:   req.PinDecision,
+		DecisionScope: scope,
+		Rationale:     strings.TrimSpace(req.Rationale),
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "message_id": msgID})
+}
+
+func (h *Handler) handleListDecisions(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
+		return
+	}
+	decisions, err := h.store.ListDecisions(r.Context(), ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id": ws,
+		"decisions":    decisions,
+	})
+}
+
+func (h *Handler) handlePinDecision(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	var req struct {
+		WorkspaceID  string `json:"workspace_id"`
+		Scope        string `json:"scope"`
+		Statement    string `json:"statement"`
+		Rationale    string `json:"rationale"`
+		SupersedesID string `json:"supersedes_id"`
+		ActorID      string `json:"actor_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkspaceID == "" {
+		req.WorkspaceID = "default"
+	}
+	p, ok := h.allowWriteWorkspace(w, r, req.WorkspaceID)
+	if !ok {
+		return
+	}
+	actor := strings.TrimSpace(req.ActorID)
+	if actor == "" {
+		if p.Email != "" {
+			actor = p.Email
+		} else {
+			actor = "human:ui"
+		}
+	}
+	dec, err := h.store.PinDecision(r.Context(), req.WorkspaceID, req.Scope, req.Statement, req.Rationale, req.SupersedesID, actor)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, dec)
+}
+
+func (h *Handler) handleUnpinDecision(w http.ResponseWriter, r *http.Request) {
+	if h.authEnabled() {
+		if _, ok := h.requestPrincipal(r); !ok {
+			writeErr(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	}
+	ws := wsParam(r)
+	p, ok := h.allowWriteWorkspace(w, r, ws)
+	if !ok {
+		return
+	}
+	decisionID := strings.TrimSpace(r.PathValue("decision_id"))
+	if decisionID == "" {
+		writeErr(w, http.StatusBadRequest, "decision_id is required")
+		return
+	}
+	actor := "human:ui"
+	if p.Email != "" {
+		actor = p.Email
+	}
+	if err := h.store.UnpinDecision(r.Context(), ws, decisionID, actor); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handler) handleCompleteTask(w http.ResponseWriter, r *http.Request) {
