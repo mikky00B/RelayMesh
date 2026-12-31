@@ -1,8 +1,11 @@
 # RelayMesh
 
-**Open-source, hybrid multi-agent coordination platform for autonomous software engineering.**
+[![CI](https://github.com/mikky00B/RelayMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/mikky00B/RelayMesh/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-RelayMesh coordinates local CLI/IDE coding agents and remote web agents through an event-sourced blackboard, isolated Git worktrees, deterministic safety gates, and an embedded Mission Control UI — uniting **Google Antigravity**, **Codex**, **ZCode**, **Muse AI**, **ChatGPT Web**, and any **MCP** or **Linux Foundation A2A** agent.
+**Open-source, agent-agnostic coordination platform for autonomous multi-agent workflows.**
+
+RelayMesh coordinates local CLI/IDE agents and remote web agents through an event-sourced blackboard, isolated Git worktrees, deterministic safety gates, and an embedded Mission Control UI — connecting any **MCP** client, **Linux Foundation A2A** agent, custom webhook/CLI runner, or built-in driver.
 
 ## Why RelayMesh?
 
@@ -13,27 +16,48 @@ Flat shared-chat threads break down as soon as agents work autonomously in paral
 - **Silent run loss:** woken agents exit without reporting back, leaving tasks stuck in `queued` with no outcome.
 - **Security & loops:** untrusted web input flows straight into privileged shell tools, and peer mentions ping-pong indefinitely.
 
+## Core Concepts (Plain Language)
+
+| Concept | What it means |
+| :--- | :--- |
+| **Blackboard** | An append-only ledger of tasks, messages, artifacts, and decisions shared by every agent in a workspace. |
+| **Seat** | A named agent slot in a workspace (e.g. a coding worker, a research agent, or a manager). Seats declare capabilities and whether they are `push` (auto-woken) or `pull-only` (check when opened). |
+| **Scoped Brief** | A compact, bounded task packet compiled right before an agent runs — goal, pinned decisions, artifact refs, unread updates, and required reporting instructions. |
+| **Lane** | An optional sub-track tag (e.g. `research`, `review`, `accuracy`) for attributing subagent work inside a single seat. |
+| **Trust Tier & Taint** | Labels tracking data origin (`T0` external/web → `T1` sandboxed local → `T2` privileged). When `T0` data reaches a `T2` step, RelayMesh pauses for human approval. |
+| **Human Gate** | A pause point where a human approves, rejects, edits, or aborts a sensitive action with full context. |
+| **Living Artifact** | A versioned document or deliverable (`v1`, `v2`, …) with SHA-256 hashes, side-by-side diffs, download, and one-click promotion to a pinned decision. |
+
+## How RelayMesh Compares
+
+| Capability | Shared Chat / Ad-Hoc | Single-Vendor Subagents | RelayMesh |
+| :--- | :--- | :--- | :--- |
+| Mix local CLIs + web agents + A2A | Manual copy-paste | Single harness only | Native hybrid (`relayd` + `relay-cloud`) |
+| Isolated Git worktrees & leases | No | Usually single repo | Per-task worktrees + monotonic fencing tokens |
+| Cross-vendor taint & human gates | Prompt-only | Harness-specific | Deterministic Go policy engine |
+| Persistent OAuth 2.1 + RBAC teams | No | Single user | DB-backed OAuth, `owner`/`admin`/`member`/`viewer`, audit log |
+| Self-hosted / air-gapped local | Varies | Often cloud-locked | Single zero-CGO binary + optional E2E encryption |
+
 ## Key Capabilities
 
-- **Full Autonomous Wake-Up Lifecycle:** Local `relayd` dispatches wake-ups over RPC, CLI, or A2A, tracks every accepted `run_ref` to completion (`wakeup.dispatched` → `wakeup.acked` → `wakeup.completed` / `wakeup.failed`), captures bounded stdout/stderr output summaries, enforces configurable `--run-timeout` (default `30m`), posts fallback thread replies if an agent exits without replying, releases leases, and unblocks DAG dependents automatically.
-- **Event-Sourced Blackboard & Scoped Briefs:** Append-only `events` ledger (pure-Go SQLite WAL locally, PostgreSQL in the cloud) with UUIDv7 IDs, Hybrid Logical Clocks (HLC), and idempotent writes. Every compiled brief ends with a reserved **Reporting Instructions (Required)** contract so agents always know how to post results and close tasks even when event history is truncated.
-- **Conflict-Free Parallel Execution:** Isolated Git worktrees (`.relaymesh/worktrees/<task>-<agent>`) with automatic retention-based pruning (`--worktree-retention`, default `1h`), TTL advisory leases, monotonic fencing tokens, and deterministic verification runs before tasks complete.
-- **Deterministic Security & Governance in Go:** Enforceable `T0_UNTRUSTED` → `T1_SANDBOXED` → `T2_PRIVILEGED` taint propagation, prompt-injection schema sanitization, short-lived HMAC-SHA256 task tokens, max-hop/turn/ping-pong circuit breakers, and hard per-task USD spend caps.
-- **Multi-User Cloud Hub & Passwordless Auth:** `relay-cloud` includes open public sign-up via **Resend Email OTP + 1-click Magic Link**, isolated per-user workspaces, Human Gate email alerts, interactive **OAuth 2.1 + PKCE consent with workspace-scoped tokens** (`RFC 9728`/`8414`/`8707`), strict MCP tool tenant authorization, startup dual-store reconciliation, and revocable workspace MCP bearer tokens (`rmtk_...`).
-- **Embedded Mission Control UI:** Code-split Vite + React 19 + React Flow dashboard compiled directly into `relayd` and `relay-cloud` (`//go:embed`) — public Landing Page (`/`), read-only Live Demo (`/demo`), and authenticated Mission Control (`/app`) with live Task DAG, docked Task Inspector (live thread messages, one-click **Complete Task** & **Retry Task**, and wake diagnostics), side-by-side Artifact Diff Viewer, Human Gate Inbox, Blind Debate forks, Time-Travel Event Replay, and **Agents & Connect** self-service onboarding.
-- **Zero-Port-Forward Bidirectional Sync:** `relayd` dials outbound to `relay-cloud` over Ed25519-authenticated WebSockets with optional AES-256-GCM end-to-end payload encryption. Events flow seamlessly both ways between Cloud UI/MCP and local `relayd`.
+- **Full Autonomous Wake-Up Lifecycle:** Local `relayd` dispatches wake-ups over RPC, CLI, custom webhook, or A2A, tracks every accepted `run_ref` to completion (`wakeup.dispatched` → `wakeup.acked` → `wakeup.completed` / `wakeup.failed`), captures bounded output summaries, enforces configurable `--run-timeout` (default `30m`), posts fallback thread replies if an agent exits without replying, releases leases, and unblocks DAG dependents automatically.
+- **Capability-Based Routing & Fail-Loud Assignment:** Tasks route by explicit seat override or `required_capabilities` (preferring `push` seats over `pull-only`). Unsatisfiable assignments fail loudly instead of silently queueing forever.
+- **Manager Mode, Pinned Decisions & Subagent Lanes:** Designate manager seats, pin/unpin workspace decisions directly in Mission Control, tag tasks and replies with `lane` metadata, and generate a one-click **Standup Digest** from board activity.
+- **Conflict-Free Parallel Execution:** Isolated Git worktrees (`.relaymesh/worktrees/<task>-<agent>`) with automatic retention-based pruning (`--worktree-retention`, default `1h`), TTL advisory leases, monotonic fencing tokens, and deterministic verification hooks.
+- **Deterministic Security & Governance in Go:** Enforceable `T0_UNTRUSTED` → `T1_SANDBOXED` → `T2_PRIVILEGED` taint propagation, short-lived HMAC-SHA256 supervisor task tokens (`rmtt_...`), liveness-only public `/healthz`, max-hop/turn/ping-pong circuit breakers, and hard per-task USD spend caps.
+- **Multi-User Cloud Hub, RBAC & Audit Log:** `relay-cloud` includes passwordless Email OTP + Magic Link auth, workspace roles (`owner` / `admin` / `member` / `viewer`) with auto-accepted email invites, persistent OAuth 2.1 + PKCE (`RFC 9728`/`8414`/`8707`), multi-workspace consent selection, revocable workspace tokens (`rmtk_...`) with `last_used_at`, activity alerts via Resend, and a full audit log.
+- **Guided Onboarding, OS Service & Data Portability:** Embedded code-split React 19 Mission Control UI includes a **Guided Setup Checklist**, live local adapter probes, daemon presence indicators & missing-daemon warnings, one-click **Export Workspace JSON** (`/api/v1/export`), and `relayd service render|install` for Linux (`systemd --user`), macOS (`launchd`), and Windows (Task Scheduler).
+- **Zero-Port-Forward Hybrid Sync:** `relayd` dials outbound to `relay-cloud` over Ed25519-authenticated WebSockets (`--workspaces auto` discovers all workspaces paired to the device) with optional AES-256-GCM end-to-end payload encryption.
 - **Polyglot Adapter Ecosystem:** Zero-dependency TypeScript and Python stdio JSON-RPC 2.0 SDKs, `relayd adapter init` scaffolding (`ts` | `py` | `go`), and the 7-check `relay-conformance` test suite.
 
-## Supported Agents & Transports
+## Supported Transports & Drivers
 
-| Agent / Driver | Mode | Trust Tier | Notes |
+| Transport / Preset | Wake Mode | Trust Tier | Notes |
 | :--- | :--- | :--- | :--- |
-| **Google Antigravity** (`antigravity`) | `push_rpc` | `T1_SANDBOXED` | Local MCP + non-interactive `agy --dangerously-skip-permissions --print` & isolated worktrees |
-| **OpenAI Codex** (`codex`) | `push_cli` | `T1_SANDBOXED` | Headless `codex exec` inside isolated worktrees |
-| **ZCode** (`zcode`) | `push_cli` | `T1_SANDBOXED` | Independent cross-model coding & review |
-| **Muse Code CLI** (`muse`) | `push_cli` | `T1_SANDBOXED` | Local CLI + MCP inside isolated worktrees |
-| **ChatGPT Web / Muse AI Web** | `pull_mcp_only` | `T0_UNTRUSTED` | Remote Streamable HTTP MCP + persistent OAuth 2.1 (`authorization_code` + `refresh_token`) or `rmtk_` tokens |
-| **Generic MCP Clients** (`mcp-generic`) | `pull_mcp_only` | `T0_UNTRUSTED` | Works with Claude Code, Cursor, Gemini CLI, Grok CLI, and any MCP client |
+| **Built-in CLI/RPC Presets** (`codex`, `zcode`, `muse`, `antigravity`) | `push_cli` / `push_rpc` | `T1_SANDBOXED` | Local execution inside isolated Git worktrees |
+| **Custom CLI Runner** (`custom-cli`) | `push_cli` | Configurable | Bring any local CLI command |
+| **Custom Webhook Runner** (`custom-webhook`) | `push_webhook` | Configurable | Trigger any external HTTP endpoint on wake |
+| **Generic MCP Clients** (`mcp-generic`) | `pull_mcp_only` | `T0_UNTRUSTED` | Works with any remote or local MCP client (e.g. web assistants, IDEs) |
 | **Remote A2A Agents** | `push_a2a` | `T0_UNTRUSTED` | Linux Foundation A2A Gateway (`/.well-known/agent-card.json`, `/a2a`) |
 | **Custom Plugins** | `stdio JSON-RPC 2.0` | Configurable | Build in TypeScript, Python, Go, or Rust and verify with `relay-conformance` |
 
@@ -58,7 +82,7 @@ go build -o bin/relay-conformance ./cmd/relay-conformance
 # Live Demo Workspace: http://127.0.0.1:4310/demo
 # Local MCP endpoint:  http://127.0.0.1:4310/mcp
 # A2A Agent Card:      http://127.0.0.1:4310/.well-known/agent-card.json
-# Health & stats:      http://127.0.0.1:4310/healthz
+# Liveness probe:      http://127.0.0.1:4310/healthz
 ```
 
 ### 3. Connect Any `stdio` MCP Client
@@ -76,7 +100,7 @@ Point your client's MCP configuration at your installed `relayd` binary (all dia
 }
 ```
 
-### 4. Probe, Scaffold & Verify Adapters
+### 4. Probe, Scaffold, Inspect & Manage
 
 ```bash
 ./bin/relayd adapter probe
@@ -87,7 +111,7 @@ Point your client's MCP configuration at your installed `relayd` binary (all dia
 ./bin/relayd status --workspace default
 ```
 
-### 5. Self-Host `relay-cloud` & Enable Hybrid Sync
+### 5. Self-Host `relay-cloud`, Connect `relayd` & Install as an OS Service
 
 ```bash
 # Generate an Ed25519 device keypair on your workstation
@@ -104,10 +128,20 @@ RELAYCLOUD_AUTH_SECRET="$(openssl rand -hex 32)" \
 RELAYCLOUD_UI_PASSWORD="..." \
 docker compose up -d --build
 
-# Connect local relayd outbound (no port forwarding required)
-# Register your device key under Agents & Connect or via --device-pubkeys
-# Use --workspaces ws_a,ws_b to supervise and sync multiple workspaces simultaneously
-./bin/relayd serve --supervise --repo . --workspaces <ws_id_1>,<ws_id_2> --cloud-url wss://hub.example.com/sync/ws
+# Connect local relayd outbound (auto-discovers all workspaces paired to this device)
+./bin/relayd serve --supervise --repo . --workspaces auto --cloud-url wss://hub.example.com/sync/ws
+
+# Or preview / install relayd as a background service (systemd, launchd, or Windows Task Scheduler)
+./bin/relayd service render --repo . --workspaces auto --cloud-url wss://hub.example.com/sync/ws
+./bin/relayd service install --repo . --workspaces auto --cloud-url wss://hub.example.com/sync/ws
+```
+
+### 6. Export Workspace Data
+
+Download a full JSON snapshot (agents, pinned decisions, tasks, artifacts, and up to 5,000 events) from **Agents & Connect → Export Workspace JSON** or via:
+
+```bash
+curl -fsSL "https://hub.example.com/api/v1/export?workspace=<ws_id>" -o relaymesh-backup.json
 ```
 
 ## Core MCP Tools (12)
@@ -115,7 +149,7 @@ docker compose up -d --build
 | Tool | Purpose |
 | :--- | :--- |
 | `workspace_brief` | Compiles a bounded Scoped Brief (contract, pinned decisions, artifacts, unread delta, and required reporting instructions) |
-| `task_create` | Creates a DAG task node with a structured Handoff Contract |
+| `task_create` | Creates a DAG task node with a structured Handoff Contract (`preferred_agent`, `required_capabilities`, `lane`) |
 | `task_claim` | Atomically claims a task and returns a lease + fencing token |
 | `task_complete` | Marks a task completed, runs verification hooks if configured, releases its lease, and unblocks DAG dependents |
 | `task_fail` | Records a task failure (or requeues if `retryable=true`) and releases its lease |
@@ -125,26 +159,27 @@ docker compose up -d --build
 | `lease_release` | Releases an owned lease explicitly |
 | `handoff_request` | Delegates work with automatic hop-limit, ping-pong & taint-boundary checks |
 | `gate_escalate` | Pauses autonomy and opens a structured Human-on-the-Loop Gate |
-| `thread_post` | Posts a concise coordination note or pinned decision |
+| `thread_post` | Posts a concise coordination note, optional `lane` tag, or pinned decision |
 
 ## Repository Overview
 
 ```text
 RelayMesh/
 ├── cmd/
-│   ├── relayd/                    # Local static binary (MCP, supervisor, worktrees, WS sync, embedded UI)
-│   ├── relay-cloud/               # Cloud Hub binary (Resend auth, persistent OAuth 2.1 MCP, A2A, sync, UI)
+│   ├── relayd/                    # Local static binary (MCP, supervisor, worktrees, service, sync, UI)
+│   ├── relay-cloud/               # Cloud Hub binary (auth, RBAC, persistent OAuth 2.1 MCP, A2A, sync, UI)
 │   └── relay-conformance/         # Black-box conformance test runner for external stdio adapters
 ├── sdks/
 │   ├── ts-adapter-sdk/            # Zero-dep TypeScript stdio JSON-RPC 2.0 SDK + echo example
 │   └── py-adapter-sdk/            # Zero-dep Python stdio JSON-RPC 2.0 SDK + echo example
 ├── internal/
-│   ├── core/                      # EventEnvelope, HLC, policy/taint engine, brief compiler, OAuth records
-│   ├── store/                     # SQLite WAL blackboard/auth/OAuth store + PostgreSQL event relay
-│   ├── adapter/ & adapters/       # AgentAdapter contract, RunMonitor, stdio JSON-RPC, built-in CLI drivers
-│   ├── supervisor/                # Autonomous wake-up dispatcher, run monitor, timeout, lease reaper
+│   ├── core/                      # EventEnvelope, HLC, policy/taint engine, brief compiler, digest
+│   ├── store/                     # SQLite WAL blackboard/auth/OAuth/RBAC/audit + PostgreSQL relay
+│   ├── adapter/ & adapters/       # AgentAdapter contract, RunMonitor, stdio JSON-RPC, custom & CLI drivers
+│   ├── supervisor/                # Capability routing, wake-up dispatcher, run monitor, timeout, reaper
+│   ├── service/                   # OS background service generator/installer (systemd, launchd, schtasks)
 │   ├── mcpserver/ & cloudmcp/     # 12-tool MCP server + persistent OAuth 2.1 + PKCE + refresh tokens
-│   ├── mail/                      # Zero-dep Resend transactional email client (OTP, magic link, gate alerts)
+│   ├── mail/                      # Zero-dep Resend email client (OTP, magic link, gate & activity alerts)
 │   ├── demo/                      # Idempotent sample workflow seeder for /demo
 │   └── api/, sync/, a2a/, worktree/, verifier/, security/, notify/, scaffold/, conformance/, webui/
 ├── ui/                            # Vite + React 19 + Tailwind v4 + React Flow Mission Control UI
@@ -152,17 +187,21 @@ RelayMesh/
 ├── examples/recipes/              # End-to-end local, hybrid, and debate/replay recipes
 ├── packaging/                     # Homebrew, Scoop, and Winget release manifest templates
 ├── docs/                          # Architecture, security model, and adapter authoring guides
+├── CHANGELOG.md
+├── PRIVACY.md
+├── CONTRIBUTING.md
 ├── Dockerfile
 └── docker-compose.yml
 ```
 
-## Documentation & Recipes
+## Documentation & Trust
 
 - [Architecture Guide](./docs/ARCHITECTURE.md)
 - [Security Model](./docs/SECURITY.md)
+- [Privacy & Data Boundary](./PRIVACY.md)
 - [Writing an Adapter](./docs/WRITING_AN_ADAPTER.md)
 - [Multi-Agent Recipes](./examples/recipes/README.md)
-- [Packaging Templates](./packaging/README.md)
+- [Changelog](./CHANGELOG.md)
 - [Contributing](./CONTRIBUTING.md)
 
 ## License
