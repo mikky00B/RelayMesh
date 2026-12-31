@@ -124,10 +124,17 @@ export interface WorkspaceAgent {
   created_at?: string;
 }
 
+export interface ProbeResult {
+  adapter_id: string;
+  available: boolean;
+  details?: string;
+}
+
 export interface AgentsResponse {
   workspace_id: string;
   agents: WorkspaceAgent[];
   built_in_drivers: AdapterManifest[];
+  probe_results?: ProbeResult[];
   public_url: string;
   mcp_url: string;
   sync_ws_url: string;

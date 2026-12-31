@@ -3,6 +3,7 @@ import {
   Bot,
   Check,
   Copy,
+  Download,
   KeyRound,
   Laptop,
   Plus,
@@ -29,6 +30,7 @@ import {
 import type {
   AgentsResponse,
   AuditEntry,
+  DaemonPresence,
   OAuthGrant,
   UserDevice,
   WorkspaceAgent,
@@ -40,6 +42,7 @@ import type {
 interface Props {
   workspace: string;
   readOnly?: boolean;
+  onlineDaemons?: DaemonPresence[];
   onChanged?: () => void;
   onNotify: (msg: string) => void;
   onError: (msg: string) => void;
@@ -134,7 +137,7 @@ function CopyButton({ value, label = 'Copy' }: { value: string; label?: string }
   );
 }
 
-export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, onError }: Props) {
+export function AgentsPanel({ workspace, readOnly = false, onlineDaemons = [], onChanged, onNotify, onError }: Props) {
   const [meta, setMeta] = useState<AgentsResponse | null>(null);
   const [tokens, setTokens] = useState<WorkspaceToken[]>([]);
   const [devices, setDevices] = useState<UserDevice[]>([]);
@@ -381,10 +384,28 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
   };
 
   const configured = meta?.agents ?? [];
+  const probeResults = meta?.probe_results ?? [];
   const syncWSURL = meta?.sync_ws_url || 'wss://relaymesh.example.com/sync/ws';
   const mcpURL = meta?.mcp_url || 'https://relaymesh.example.com/mcp';
   const keygenCmd = 'relayd sync keygen';
   const serveCmd = `relayd serve --supervise --repo . --workspaces auto --cloud-url ${syncWSURL}`;
+  const serviceInstallCmd = `relayd service install --repo . --workspaces auto --cloud-url ${syncWSURL}`;
+  const exportURL = `/api/v1/export?workspace=${encodeURIComponent(workspace)}`;
+  const hasLocalProbeReady = probeResults.some((p) => p.available);
+  const setupSteps = [
+    { label: 'Workspace active', done: Boolean(workspace), detail: workspace || 'Select a workspace' },
+    { label: 'Agent seat configured', done: configured.length > 0, detail: configured.length > 0 ? `${configured.length} seat${configured.length === 1 ? '' : 's'}` : 'Add a preset or custom seat' },
+    {
+      label: 'Credentials or device ready',
+      done: devices.length > 0 || tokens.length > 0 || grants.length > 0 || hasLocalProbeReady,
+      detail: hasLocalProbeReady ? 'Local adapter detected' : devices.length > 0 || tokens.length > 0 || grants.length > 0 ? 'Connected' : 'Pair daemon or generate token',
+    },
+    {
+      label: 'Execution path ready',
+      done: onlineDaemons.length > 0 || hasLocalProbeReady || (configured.length > 0 && configured.every((a) => a.wake_mode === 'pull_mcp_only')),
+      detail: onlineDaemons.length > 0 ? `${onlineDaemons.length} daemon online` : hasLocalProbeReady ? 'Local CLI ready' : configured.length > 0 && configured.every((a) => a.wake_mode === 'pull_mcp_only') ? 'Pull-only MCP seats' : 'Start relayd service',
+    },
+  ];
   const displayTok = revealedToken || 'rmtk_YOUR_WORKSPACE_TOKEN';
   const mcpConfigJSON = JSON.stringify(
     {
@@ -411,6 +432,70 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
 
   return (
     <div className="space-y-5">
+      {/* Guided Setup Checklist */}
+      <section className="rounded-xl border border-zinc-800 bg-[#111114] px-5 py-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-50">Guided Setup Checklist</h2>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Verify each link in the loop for <code className="text-zinc-200">{workspace}</code> — works with any MCP client, A2A agent, or local CLI.
+            </p>
+          </div>
+          <a
+            href={exportURL}
+            download={`relaymesh-${workspace}.json`}
+            className="rm-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-emerald-500/60 hover:text-zinc-50 shrink-0"
+          >
+            <Download className="h-3.5 w-3.5 text-emerald-400" />
+            <span>Export Workspace JSON</span>
+          </a>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {setupSteps.map((step, idx) => (
+            <div
+              key={step.label}
+              className={`rounded-lg border px-3 py-2.5 flex items-start gap-2.5 ${
+                step.done ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-zinc-800 bg-[#09090b]/60'
+              }`}
+            >
+              <span
+                className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-mono ${
+                  step.done ? 'bg-emerald-500/20 text-emerald-300' : 'bg-zinc-800 text-zinc-400'
+                }`}
+              >
+                {step.done ? <Check className="h-2.5 w-2.5" /> : idx + 1}
+              </span>
+              <div className="min-w-0">
+                <div className={`text-xs font-medium ${step.done ? 'text-zinc-100' : 'text-zinc-300'}`}>{step.label}</div>
+                <div className="text-[11px] text-zinc-500 truncate">{step.detail}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+        {probeResults.length > 0 && (
+          <div className="pt-2 border-t border-zinc-800/80 space-y-1.5">
+            <div className="text-[11px] font-medium text-zinc-400">Local Adapter Probes</div>
+            <div className="flex flex-wrap gap-2">
+              {probeResults.map((p) => (
+                <span
+                  key={p.adapter_id}
+                  title={p.details || (p.available ? 'Available' : 'Not detected on PATH')}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
+                    p.available
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                      : 'border-zinc-800 bg-[#09090b] text-zinc-500'
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${p.available ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
+                  <span>{p.adapter_id}</span>
+                  <span>{p.available ? 'ready' : 'missing'}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* Section 1: Workspace Agents */}
       <section className="rounded-xl border border-zinc-800 bg-[#111114] overflow-hidden">
         <div className="px-5 py-4 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3">
@@ -689,6 +774,19 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
               <pre className="rounded-lg border border-zinc-800 bg-[#09090b] px-3 py-2.5 font-mono text-[11px] text-zinc-200 overflow-x-auto whitespace-pre-wrap break-all m-0">
                 {serveCmd}
               </pre>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-zinc-300 font-medium">
+                <span>Or install as a background OS service</span>
+                <CopyButton value={serviceInstallCmd} />
+              </div>
+              <pre className="rounded-lg border border-zinc-800 bg-[#09090b] px-3 py-2.5 font-mono text-[11px] text-zinc-300 overflow-x-auto whitespace-pre-wrap break-all m-0">
+                {serviceInstallCmd}
+              </pre>
+              <p className="text-[11px] text-zinc-500">
+                Supports Linux (<code>systemd --user</code>), macOS (<code>launchd</code>), and Windows (Task Scheduler). Use <code>relayd service render</code> to preview first.
+              </p>
             </div>
           </div>
         </section>

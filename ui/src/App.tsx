@@ -1052,6 +1052,7 @@ export default function App() {
               <AgentsPanel
                 workspace={activeWorkspace}
                 readOnly={isReadOnlyDemo}
+                onlineDaemons={onlineDaemons}
                 onChanged={() => void load()}
                 onNotify={notify}
                 onError={setError}
