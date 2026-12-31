@@ -129,10 +129,12 @@ type HandoffContract struct {
 	Constraints        []string       `json:"constraints,omitempty"`
 	AcceptanceCriteria []string       `json:"acceptance_criteria,omitempty"`
 	OutputSchema       map[string]any `json:"output_schema,omitempty"`
-	DependsOn          []string       `json:"depends_on,omitempty"`
-	Budget             Budget         `json:"budget"`
-	PreferredAgent     string         `json:"preferred_agent,omitempty"`
-	Branch             string         `json:"branch,omitempty"`
+	DependsOn            []string       `json:"depends_on,omitempty"`
+	RequiredCapabilities []string       `json:"required_capabilities,omitempty"`
+	Lane                 string         `json:"lane,omitempty"`
+	Budget               Budget         `json:"budget"`
+	PreferredAgent       string         `json:"preferred_agent,omitempty"`
+	Branch               string         `json:"branch,omitempty"`
 }
 
 // EventEnvelope is the canonical immutable event record in RelayMesh.
@@ -268,6 +270,7 @@ type MessagePostedPayload struct {
 	ThreadID     string        `json:"thread_id"`
 	TaskID       string        `json:"task_id,omitempty"`
 	Body         string        `json:"body"`
+	Lane         string        `json:"lane,omitempty"`
 	Mentions     []string      `json:"mentions,omitempty"`
 	ArtifactRefs []ArtifactRef `json:"artifact_refs,omitempty"`
 }

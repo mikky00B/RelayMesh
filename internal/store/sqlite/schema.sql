@@ -122,16 +122,17 @@ CREATE TABLE IF NOT EXISTS decisions_view (
 );
 
 CREATE TABLE IF NOT EXISTS messages_view (
-  message_id        TEXT PRIMARY KEY,
-  workspace_id      TEXT NOT NULL,
-  thread_id         TEXT NOT NULL,
-  task_id           TEXT,
-  author_id         TEXT NOT NULL,
-  body              TEXT NOT NULL,
-  mentions_json     TEXT NOT NULL DEFAULT '[]',
+  message_id         TEXT PRIMARY KEY,
+  workspace_id       TEXT NOT NULL,
+  thread_id          TEXT NOT NULL,
+  task_id            TEXT,
+  author_id          TEXT NOT NULL,
+  body               TEXT NOT NULL,
+  lane               TEXT NOT NULL DEFAULT '',
+  mentions_json      TEXT NOT NULL DEFAULT '[]',
   artifact_refs_json TEXT NOT NULL DEFAULT '[]',
-  tainted           INTEGER NOT NULL DEFAULT 0,
-  created_seq       INTEGER NOT NULL
+  tainted            INTEGER NOT NULL DEFAULT 0,
+  created_seq        INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS taint_lineage (
@@ -191,6 +192,7 @@ CREATE TABLE IF NOT EXISTS workspace_agents (
   capabilities_json TEXT NOT NULL DEFAULT '[]',
   command           TEXT NOT NULL DEFAULT '',
   webhook_url       TEXT NOT NULL DEFAULT '',
+  is_manager        INTEGER NOT NULL DEFAULT 0,
   created_at        TEXT NOT NULL,
   PRIMARY KEY (workspace_id, agent_id)
 );
@@ -253,3 +255,40 @@ CREATE TABLE IF NOT EXISTS queued_briefs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_queued_briefs_agent ON queued_briefs (agent_id, acked);
+
+CREATE TABLE IF NOT EXISTS workspace_members (
+  workspace_id TEXT NOT NULL,
+  user_id      TEXT NOT NULL,
+  email        TEXT NOT NULL,
+  role         TEXT NOT NULL,
+  invited_by   TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members (user_id);
+
+CREATE TABLE IF NOT EXISTS workspace_invites (
+  invite_id    TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  email        TEXT NOT NULL,
+  role         TEXT NOT NULL,
+  invited_by   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  accepted_at  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_invites_email ON workspace_invites (email);
+
+CREATE TABLE IF NOT EXISTS workspace_audit_log (
+  audit_id     TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  actor_id     TEXT NOT NULL,
+  actor_email  TEXT NOT NULL DEFAULT '',
+  action       TEXT NOT NULL,
+  target       TEXT NOT NULL DEFAULT '',
+  detail       TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_audit_ws ON workspace_audit_log (workspace_id, created_at);

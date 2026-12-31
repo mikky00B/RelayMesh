@@ -29,6 +29,7 @@ type WorkspaceAgent struct {
 	Capabilities []string `json:"capabilities"`
 	Command      string   `json:"command,omitempty"`
 	WebhookURL   string   `json:"webhook_url,omitempty"`
+	IsManager    bool     `json:"is_manager,omitempty"`
 	CreatedAt    string   `json:"created_at"`
 }
 
@@ -94,10 +95,14 @@ func (s *Store) UpsertWorkspaceAgent(ctx context.Context, a WorkspaceAgent) (Wor
 		return WorkspaceAgent{}, err
 	}
 
+	isMgr := 0
+	if a.IsManager {
+		isMgr = 1
+	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO workspace_agents (
-			workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, command, webhook_url, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, command, webhook_url, is_manager, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(workspace_id, agent_id) DO UPDATE SET
 			display_name = excluded.display_name,
 			driver = excluded.driver,
@@ -106,8 +111,9 @@ func (s *Store) UpsertWorkspaceAgent(ctx context.Context, a WorkspaceAgent) (Wor
 			role_prompt = excluded.role_prompt,
 			capabilities_json = excluded.capabilities_json,
 			command = excluded.command,
-			webhook_url = excluded.webhook_url`,
-		a.WorkspaceID, a.AgentID, a.DisplayName, a.Driver, a.WakeMode, a.TrustTier, a.RolePrompt, string(capsJSON), a.Command, a.WebhookURL, a.CreatedAt,
+			webhook_url = excluded.webhook_url,
+			is_manager = excluded.is_manager`,
+		a.WorkspaceID, a.AgentID, a.DisplayName, a.Driver, a.WakeMode, a.TrustTier, a.RolePrompt, string(capsJSON), a.Command, a.WebhookURL, isMgr, a.CreatedAt,
 	)
 	if err != nil {
 		return WorkspaceAgent{}, fmt.Errorf("upsert workspace agent: %w", err)
@@ -121,7 +127,7 @@ func (s *Store) ListWorkspaceAgents(ctx context.Context, workspaceID string) ([]
 		workspaceID = "default"
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, COALESCE(command, ''), COALESCE(webhook_url, ''), created_at
+		SELECT workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, COALESCE(command, ''), COALESCE(webhook_url, ''), COALESCE(is_manager, 0), created_at
 		FROM workspace_agents
 		WHERE workspace_id = ?
 		ORDER BY created_at ASC, agent_id ASC`, workspaceID)
@@ -134,9 +140,11 @@ func (s *Store) ListWorkspaceAgents(ctx context.Context, workspaceID string) ([]
 	for rows.Next() {
 		var a WorkspaceAgent
 		var capsJSON string
-		if err := rows.Scan(&a.WorkspaceID, &a.AgentID, &a.DisplayName, &a.Driver, &a.WakeMode, &a.TrustTier, &a.RolePrompt, &capsJSON, &a.Command, &a.WebhookURL, &a.CreatedAt); err != nil {
+		var isMgr int
+		if err := rows.Scan(&a.WorkspaceID, &a.AgentID, &a.DisplayName, &a.Driver, &a.WakeMode, &a.TrustTier, &a.RolePrompt, &capsJSON, &a.Command, &a.WebhookURL, &isMgr, &a.CreatedAt); err != nil {
 			return nil, err
 		}
+		a.IsManager = isMgr == 1
 		_ = json.Unmarshal([]byte(capsJSON), &a.Capabilities)
 		if a.Capabilities == nil {
 			a.Capabilities = []string{}
@@ -154,17 +162,19 @@ func (s *Store) GetWorkspaceAgent(ctx context.Context, workspaceID, agentID stri
 	agentID = strings.ToLower(strings.TrimSpace(agentID))
 	var a WorkspaceAgent
 	var capsJSON string
+	var isMgr int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, COALESCE(command, ''), COALESCE(webhook_url, ''), created_at
+		SELECT workspace_id, agent_id, display_name, driver, wake_mode, trust_tier, role_prompt, capabilities_json, COALESCE(command, ''), COALESCE(webhook_url, ''), COALESCE(is_manager, 0), created_at
 		FROM workspace_agents
 		WHERE workspace_id = ? AND agent_id = ?`, workspaceID, agentID,
-	).Scan(&a.WorkspaceID, &a.AgentID, &a.DisplayName, &a.Driver, &a.WakeMode, &a.TrustTier, &a.RolePrompt, &capsJSON, &a.Command, &a.WebhookURL, &a.CreatedAt)
+	).Scan(&a.WorkspaceID, &a.AgentID, &a.DisplayName, &a.Driver, &a.WakeMode, &a.TrustTier, &a.RolePrompt, &capsJSON, &a.Command, &a.WebhookURL, &isMgr, &a.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WorkspaceAgent{}, false, nil
 	}
 	if err != nil {
 		return WorkspaceAgent{}, false, err
 	}
+	a.IsManager = isMgr == 1
 	_ = json.Unmarshal([]byte(capsJSON), &a.Capabilities)
 	if a.Capabilities == nil {
 		a.Capabilities = []string{}

@@ -189,8 +189,10 @@ type TaskCreateInput struct {
 	Goal               string             `json:"goal" jsonschema:"Clear objective for the task"`
 	Constraints        []string           `json:"constraints,omitempty" jsonschema:"Hard constraints agents must follow"`
 	AcceptanceCriteria []string           `json:"acceptance_criteria,omitempty" jsonschema:"Verification criteria to mark done"`
-	DependsOn          []string           `json:"depends_on,omitempty" jsonschema:"Task IDs that must complete before this task"`
-	Inputs             []core.ArtifactRef `json:"inputs,omitempty" jsonschema:"Input artifact references"`
+	DependsOn            []string           `json:"depends_on,omitempty" jsonschema:"Task IDs that must complete before this task"`
+	RequiredCapabilities []string           `json:"required_capabilities,omitempty" jsonschema:"Optional capability tags for automatic routing when preferred_agent is omitted"`
+	Lane                 string             `json:"lane,omitempty" jsonschema:"Optional subagent lane tag (e.g. research, review, security)"`
+	Inputs               []core.ArtifactRef `json:"inputs,omitempty" jsonschema:"Input artifact references"`
 	PreferredAgent     string             `json:"preferred_agent,omitempty" jsonschema:"Suggested agent ID to execute the task"`
 	Branch             string             `json:"branch,omitempty" jsonschema:"Optional git branch/worktree label"`
 	MaxHops            int                `json:"max_hops,omitempty" jsonschema:"Max agent-to-agent hops (default 6)"`
@@ -229,8 +231,10 @@ func registerTaskCreateTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 				Inputs:             in.Inputs,
 				Constraints:        in.Constraints,
 				AcceptanceCriteria: in.AcceptanceCriteria,
-				DependsOn:          in.DependsOn,
-				PreferredAgent:     in.PreferredAgent,
+				DependsOn:            in.DependsOn,
+				RequiredCapabilities: in.RequiredCapabilities,
+				Lane:                 in.Lane,
+				PreferredAgent:       in.PreferredAgent,
 				Branch:             in.Branch,
 				Budget: core.Budget{
 					MaxHops:  in.MaxHops,
@@ -614,6 +618,7 @@ type ThreadPostInput struct {
 	AuthorID       string             `json:"author_id" jsonschema:"Posting agent or human ID"`
 	TrustTier      string             `json:"trust_tier,omitempty" jsonschema:"T0_UNTRUSTED | T1_SANDBOXED | T2_PRIVILEGED"`
 	Body           string             `json:"body" jsonschema:"Concise coordination message or decision statement"`
+	Lane           string             `json:"lane,omitempty" jsonschema:"Optional subagent lane tag attributing this reply"`
 	Mentions       []string           `json:"mentions,omitempty" jsonschema:"Mentioned agent IDs"`
 	ArtifactRefs   []core.ArtifactRef `json:"artifact_refs,omitempty" jsonschema:"Referenced artifacts"`
 	PinDecision    bool               `json:"pin_decision,omitempty" jsonschema:"If true, pins this body as a durable decision"`
@@ -643,6 +648,7 @@ func registerThreadPostTool(s *mcp.Server, store *sqlite.Store, opts Options) {
 			AuthorID:       in.AuthorID,
 			TrustTier:      trustTierOrDefault(in.TrustTier),
 			Body:           in.Body,
+			Lane:           in.Lane,
 			Mentions:       in.Mentions,
 			ArtifactRefs:   in.ArtifactRefs,
 			PinDecision:    in.PinDecision,

@@ -106,6 +106,10 @@ func Open(dbPath, nodeID string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate user_devices columns: %w", err)
 	}
+	if err := ensureMessageColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate messages_view columns: %w", err)
+	}
 
 	return &Store{
 		db:    db,
@@ -123,6 +127,13 @@ func ensureWorkspaceAgentColumns(db *sql.DB) error {
 	return ensureTableColumns(db, "workspace_agents", map[string]string{
 		"command":     `ALTER TABLE workspace_agents ADD COLUMN command TEXT NOT NULL DEFAULT ''`,
 		"webhook_url": `ALTER TABLE workspace_agents ADD COLUMN webhook_url TEXT NOT NULL DEFAULT ''`,
+		"is_manager":  `ALTER TABLE workspace_agents ADD COLUMN is_manager INTEGER NOT NULL DEFAULT 0`,
+	})
+}
+
+func ensureMessageColumns(db *sql.DB) error {
+	return ensureTableColumns(db, "messages_view", map[string]string{
+		"lane": `ALTER TABLE messages_view ADD COLUMN lane TEXT NOT NULL DEFAULT ''`,
 	})
 }
 
@@ -790,9 +801,9 @@ func applyProjectionTx(ctx context.Context, tx *sql.Tx, env core.EventEnvelope) 
 		mentionsJSON, _ := json.Marshal(p.Mentions)
 		refsJSON, _ := json.Marshal(p.ArtifactRefs)
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO messages_view (message_id, workspace_id, thread_id, task_id, author_id, body, mentions_json, artifact_refs_json, tainted, created_seq)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.MessageID, env.WorkspaceID, p.ThreadID, nullStr(p.TaskID), env.Actor.ID, p.Body,
+			INSERT INTO messages_view (message_id, workspace_id, thread_id, task_id, author_id, body, lane, mentions_json, artifact_refs_json, tainted, created_seq)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.MessageID, env.WorkspaceID, p.ThreadID, nullStr(p.TaskID), env.Actor.ID, p.Body, p.Lane,
 			string(mentionsJSON), string(refsJSON), boolToInt(env.Taint.Tainted), env.Seq,
 		)
 		return err
@@ -1497,6 +1508,7 @@ type ThreadPostParams struct {
 	AuthorID       string
 	TrustTier      core.TrustTier
 	Body           string
+	Lane           string
 	Mentions       []string
 	ArtifactRefs   []core.ArtifactRef
 	PinDecision    bool
@@ -1525,6 +1537,7 @@ func (s *Store) PostThread(ctx context.Context, p ThreadPostParams) (string, err
 		ThreadID:     p.ThreadID,
 		TaskID:       p.TaskID,
 		Body:         p.Body,
+		Lane:         strings.TrimSpace(p.Lane),
 		Mentions:     p.Mentions,
 		ArtifactRefs: p.ArtifactRefs,
 	})
@@ -2050,6 +2063,102 @@ func (s *Store) ListRunnableTasks(ctx context.Context, workspaceID string) ([]co
 	return runnable, nil
 }
 
+// WorkspaceDigest summarizes current board activity for manager reviews and standups.
+type WorkspaceDigest struct {
+	WorkspaceID     string             `json:"workspace_id"`
+	GeneratedAt     string             `json:"generated_at"`
+	Managers        []string           `json:"managers"`
+	CompletedCount  int                `json:"completed_count"`
+	FailedCount     int                `json:"failed_count"`
+	QueuedCount     int                `json:"queued_count"`
+	RunningCount    int                `json:"running_count"`
+	OpenGateCount   int                `json:"open_gate_count"`
+	RecentCompleted []core.TaskSummary `json:"recent_completed"`
+	StuckTasks      []core.TaskSummary `json:"stuck_tasks"`
+	PinnedDecisions []DecisionSummary  `json:"pinned_decisions"`
+	Markdown        string             `json:"markdown"`
+}
+
+// BuildDigest generates a concise manager standup digest from materialized workspace state.
+func (s *Store) BuildDigest(ctx context.Context, workspaceID string) (WorkspaceDigest, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	tasks, err := s.ListTasks(ctx, workspaceID)
+	if err != nil {
+		return WorkspaceDigest{}, err
+	}
+	agents, _ := s.ListWorkspaceAgents(ctx, workspaceID)
+	gates, _ := s.ListGates(ctx, workspaceID, "open")
+	decisions, _ := s.ListDecisions(ctx, workspaceID)
+
+	d := WorkspaceDigest{
+		WorkspaceID:     workspaceID,
+		GeneratedAt:     time.Now().UTC().Format(time.RFC3339),
+		Managers:        make([]string, 0),
+		OpenGateCount:   len(gates),
+		RecentCompleted: make([]core.TaskSummary, 0),
+		StuckTasks:      make([]core.TaskSummary, 0),
+		PinnedDecisions: decisions,
+	}
+	for _, a := range agents {
+		if a.IsManager {
+			d.Managers = append(d.Managers, a.AgentID)
+		}
+	}
+	for _, t := range tasks {
+		switch t.State {
+		case core.TaskStateCompleted:
+			d.CompletedCount++
+			if len(d.RecentCompleted) < 5 {
+				d.RecentCompleted = append(d.RecentCompleted, t)
+			}
+		case core.TaskStateFailed:
+			d.FailedCount++
+			d.StuckTasks = append(d.StuckTasks, t)
+		case core.TaskStateRunning, core.TaskStateLeased:
+			d.RunningCount++
+			if t.WakeStatus == "timed_out" || t.WakeStatus == "failed" {
+				d.StuckTasks = append(d.StuckTasks, t)
+			}
+		case core.TaskStateQueued, core.TaskStateInputRequired:
+			d.QueuedCount++
+			if t.WakeStatus == "failed" || t.WakeStatus == "timed_out" || t.State == core.TaskStateInputRequired {
+				d.StuckTasks = append(d.StuckTasks, t)
+			}
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Standup Digest — %s\n", workspaceID)
+	fmt.Fprintf(&b, "Generated: %s\n", d.GeneratedAt)
+	if len(d.Managers) > 0 {
+		fmt.Fprintf(&b, "Managers: %s\n", strings.Join(d.Managers, ", "))
+	}
+	fmt.Fprintf(&b, "\n## Snapshot\n- Completed: %d\n- Running: %d\n- Queued: %d\n- Failed: %d\n- Open gates: %d\n",
+		d.CompletedCount, d.RunningCount, d.QueuedCount, d.FailedCount, d.OpenGateCount)
+	if len(d.StuckTasks) > 0 {
+		b.WriteString("\n## Needs Attention\n")
+		for _, t := range d.StuckTasks {
+			fmt.Fprintf(&b, "- [%s] %s (`%s`)\n", t.State, t.Title, t.TaskID)
+		}
+	}
+	if len(d.RecentCompleted) > 0 {
+		b.WriteString("\n## Recently Completed\n")
+		for _, t := range d.RecentCompleted {
+			fmt.Fprintf(&b, "- %s (`%s`)\n", t.Title, t.TaskID)
+		}
+	}
+	if len(d.PinnedDecisions) > 0 {
+		b.WriteString("\n## Active Decisions\n")
+		for _, dec := range d.PinnedDecisions {
+			fmt.Fprintf(&b, "- [%s] %s\n", dec.Scope, dec.Statement)
+		}
+	}
+	d.Markdown = b.String()
+	return d, nil
+}
+
 // DecisionSummary represents a pinned durable decision in decisions_view.
 type DecisionSummary struct {
 	DecisionID   string `json:"decision_id"`
@@ -2167,6 +2276,7 @@ type TaskMessage struct {
 	TaskID       string             `json:"task_id,omitempty"`
 	AuthorID     string             `json:"author_id"`
 	Body         string             `json:"body"`
+	Lane         string             `json:"lane,omitempty"`
 	Mentions     []string           `json:"mentions,omitempty"`
 	ArtifactRefs []core.ArtifactRef `json:"artifact_refs,omitempty"`
 	Tainted      bool               `json:"tainted"`
@@ -2185,7 +2295,7 @@ func (s *Store) ListTaskMessages(ctx context.Context, workspaceID, taskID string
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT m.message_id, m.workspace_id, m.thread_id, COALESCE(m.task_id, ''),
-		       m.author_id, m.body, m.mentions_json, m.artifact_refs_json,
+		       m.author_id, m.body, COALESCE(m.lane, ''), m.mentions_json, m.artifact_refs_json,
 		       m.tainted, m.created_seq, COALESCE(e.ts, '')
 		FROM messages_view m
 		LEFT JOIN events e ON e.workspace_id = m.workspace_id AND e.seq = m.created_seq
@@ -2205,7 +2315,7 @@ func (s *Store) ListTaskMessages(ctx context.Context, workspaceID, taskID string
 		var taintedInt int
 		if err := rows.Scan(
 			&m.MessageID, &m.WorkspaceID, &m.ThreadID, &m.TaskID,
-			&m.AuthorID, &m.Body, &mentionsJSON, &refsJSON,
+			&m.AuthorID, &m.Body, &m.Lane, &mentionsJSON, &refsJSON,
 			&taintedInt, &m.Seq, &m.TS,
 		); err != nil {
 			return nil, err

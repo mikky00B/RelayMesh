@@ -355,7 +355,34 @@ func (s *Supervisor) resolveAdapter(ctx context.Context, task core.TaskSummary) 
 		return nil, fmt.Errorf("no adapter %q is registered for workspace %q — register an adapter seat or reassign the task", targetID, s.cfg.WorkspaceID)
 	}
 
-	// Only when no explicit assignee/preferred agent was set, pick a default seat.
+	// Capability-based routing when no explicit assignee/preferred seat is set.
+	if len(task.Contract.RequiredCapabilities) > 0 {
+		if len(seats) > 0 {
+			var pullMatch *sqlite.WorkspaceAgent
+			for i := range seats {
+				if hasAllCapabilities(seats[i].Capabilities, task.Contract.RequiredCapabilities) {
+					if seats[i].WakeMode != string(adapter.WakePullMCPOnly) {
+						return s.buildSeatAdapter(seats[i])
+					}
+					if pullMatch == nil {
+						pullMatch = &seats[i]
+					}
+				}
+			}
+			if pullMatch != nil {
+				return s.buildSeatAdapter(*pullMatch)
+			}
+			return nil, fmt.Errorf("no seat in workspace %q satisfies required capabilities [%s] — add capabilities in Agents & Connect or assign a seat explicitly", s.cfg.WorkspaceID, strings.Join(task.Contract.RequiredCapabilities, ", "))
+		}
+		for _, a := range s.reg.All() {
+			if hasAllCapabilities(a.Manifest().Capabilities, task.Contract.RequiredCapabilities) {
+				return a, nil
+			}
+		}
+		return nil, fmt.Errorf("no registered adapter satisfies required capabilities [%s]", strings.Join(task.Contract.RequiredCapabilities, ", "))
+	}
+
+	// Only when no explicit assignee/preferred agent or capability filter was set, pick a default seat.
 	if len(seats) > 0 {
 		return s.buildSeatAdapter(seats[0])
 	}
@@ -367,6 +394,23 @@ func (s *Supervisor) resolveAdapter(ctx context.Context, task core.TaskSummary) 
 		return all[0], nil
 	}
 	return nil, fmt.Errorf("no adapters registered to run task %s", task.TaskID)
+}
+
+func hasAllCapabilities(have, need []string) bool {
+	if len(need) == 0 {
+		return true
+	}
+	set := make(map[string]bool, len(have))
+	for _, c := range have {
+		set[strings.ToLower(strings.TrimSpace(c))] = true
+	}
+	for _, req := range need {
+		key := strings.ToLower(strings.TrimSpace(req))
+		if key != "" && !set[key] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Supervisor) buildSeatAdapter(seat sqlite.WorkspaceAgent) (adapter.AgentAdapter, error) {
