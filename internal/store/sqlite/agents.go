@@ -319,6 +319,37 @@ func (s *Store) LookupDevicePublicKey(ctx context.Context, deviceID string) (ed2
 	return ed25519.PublicKey(raw), true
 }
 
+// ListDeviceWorkspaces returns all workspace IDs owned by the user paired with deviceID.
+func (s *Store) ListDeviceWorkspaces(ctx context.Context, deviceID string) ([]string, error) {
+	var ownerUserID string
+	err := s.db.QueryRowContext(ctx, `SELECT owner_user_id FROM user_devices WHERE device_id = ?`, strings.TrimSpace(deviceID)).Scan(&ownerUserID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT workspace_id
+		FROM user_workspaces
+		WHERE owner_user_id = ?
+		ORDER BY created_at ASC`, ownerUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]string, 0)
+	for rows.Next() {
+		var ws string
+		if err := rows.Scan(&ws); err != nil {
+			return nil, err
+		}
+		out = append(out, ws)
+	}
+	return out, rows.Err()
+}
+
 // CreateWorkspaceToken stores a hashed workspace MCP bearer token.
 func (s *Store) CreateWorkspaceToken(ctx context.Context, workspaceID, ownerUserID, name, tokenPrefix, tokenHash string) (WorkspaceToken, error) {
 	name = strings.TrimSpace(name)

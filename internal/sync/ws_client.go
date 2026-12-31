@@ -81,6 +81,48 @@ func (c *Client) SyncOnce(ctx context.Context) (pushed, pulled int, err error) {
 	return c.syncConn(ctx, conn)
 }
 
+// DiscoverWorkspaces asks the cloud hub which workspaces are paired to this device's account.
+func (c *Client) DiscoverWorkspaces(ctx context.Context) ([]string, error) {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("dial sync hub: %w", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	if err := writeFrame(ctx, conn, Frame{Type: "discover"}); err != nil {
+		return nil, err
+	}
+	resp, err := readFrame(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Type == "error" {
+		return nil, fmt.Errorf("discover rejected: %s", resp.Error)
+	}
+	return resp.Workspaces, nil
+}
+
+// SendHeartbeat reports the workspaces this daemon is currently serving to the cloud hub.
+func (c *Client) SendHeartbeat(ctx context.Context, workspaces []string) error {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return fmt.Errorf("dial sync hub: %w", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	if err := writeFrame(ctx, conn, Frame{Type: "heartbeat", Workspaces: workspaces}); err != nil {
+		return err
+	}
+	resp, err := readFrame(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if resp.Type == "error" {
+		return fmt.Errorf("heartbeat rejected: %s", resp.Error)
+	}
+	return nil
+}
+
 func (c *Client) syncConn(ctx context.Context, conn *websocket.Conn) (pushed, pulled int, err error) {
 	pushedSeq, pulledSeq, err := c.store.GetSyncCursor(ctx, c.cfg.PeerID, c.cfg.WorkspaceID)
 	if err != nil {

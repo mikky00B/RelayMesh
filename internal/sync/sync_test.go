@@ -229,3 +229,52 @@ func TestOutboundWebSocketLargeFrameSync(t *testing.T) {
 		t.Fatalf("local large task mismatch: err=%v len=%d", err, len(gotLocal.Contract.Goal))
 	}
 }
+
+func TestDiscoverWorkspacesAndDaemonPresence(t *testing.T) {
+	ctx := context.Background()
+	localStore, err := sqlite.Open(filepath.Join(t.TempDir(), "local.db"), "relayd-local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localStore.Close()
+
+	cloudStore, err := sqlite.Open(filepath.Join(t.TempDir(), "cloud.db"), "relay-cloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cloudStore.Close()
+
+	hub := NewHub(cloudStore, HubConfig{
+		AllowUnverified: true,
+		ListDeviceWorkspaces: func(_ context.Context, _ string) ([]string, error) {
+			return []string{"ws_one", "ws_two"}, nil
+		},
+	})
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	client := NewClient(localStore, ClientConfig{
+		CloudWSURL: srv.URL,
+		PeerID:     "cloud-hub",
+	})
+
+	discovered, err := client.DiscoverWorkspaces(ctx)
+	if err != nil {
+		t.Fatalf("DiscoverWorkspaces: %v", err)
+	}
+	if len(discovered) != 2 || discovered[0] != "ws_one" || discovered[1] != "ws_two" {
+		t.Fatalf("unexpected discovered workspaces: %v", discovered)
+	}
+
+	if err := client.SendHeartbeat(ctx, []string{"ws_one", "ws_two"}); err != nil {
+		t.Fatalf("SendHeartbeat: %v", err)
+	}
+
+	online := hub.OnlineDaemons("ws_two")
+	if len(online) != 1 || online[0].DeviceID != "dev-local" || !online[0].Online {
+		t.Fatalf("unexpected online daemons for ws_two: %+v", online)
+	}
+	if len(hub.OnlineDaemons("ws_other")) != 0 {
+		t.Fatal("expected no online daemon for ws_other")
+	}
+}

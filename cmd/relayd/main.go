@@ -94,7 +94,11 @@ func main() {
 			}
 			defer store.Close()
 
+			autoDiscover := cloudURL != "" && (strings.EqualFold(strings.TrimSpace(serveWorkspaces), "auto") || (!cmd.Flags().Changed("workspace") && !cmd.Flags().Changed("workspaces")))
 			workspaces := parseWorkspaceList(serveWorkspace, serveWorkspaces)
+			if autoDiscover && strings.EqualFold(strings.TrimSpace(serveWorkspaces), "auto") {
+				workspaces = []string{parseWorkspaceList(serveWorkspace, "")[0]}
+			}
 			primaryWorkspace := workspaces[0]
 
 			mcpSrv := mcpserver.New(store)
@@ -121,6 +125,21 @@ func main() {
 			var supMu sync.RWMutex
 			sups := make(map[string]*supervisor.Supervisor, len(workspaces))
 
+			var wsMu sync.RWMutex
+			activeWS := make(map[string]bool, len(workspaces))
+			for _, ws := range workspaces {
+				activeWS[ws] = true
+			}
+			listActiveWS := func() []string {
+				wsMu.RLock()
+				defer wsMu.RUnlock()
+				out := make([]string, 0, len(activeWS))
+				for ws := range activeWS {
+					out = append(out, ws)
+				}
+				return out
+			}
+
 			reg := adapters.DefaultRegistry()
 			mux := http.NewServeMux()
 			mux.Handle("/mcp", optionalTaskTokenMiddleware(taskTokenSecret, mcpHandler))
@@ -135,6 +154,23 @@ func main() {
 					if sup != nil {
 						sup.MarkDone(taskID)
 					}
+				},
+				LookupDaemons: func(wsID string) []api.DaemonPresenceInfo {
+					if !supervise {
+						return nil
+					}
+					wsMu.RLock()
+					ok := activeWS[wsID]
+					wsMu.RUnlock()
+					if !ok {
+						return nil
+					}
+					return []api.DaemonPresenceInfo{{
+						DeviceID:   nodeID,
+						Workspaces: listActiveWS(),
+						LastSeenAt: time.Now().UTC().Format(time.RFC3339),
+						Online:     true,
+					}}
 				},
 			}).Mount(mux)
 			a2a.NewGateway(store, "http://"+addr, primaryWorkspace).Mount(mux)
@@ -162,23 +198,35 @@ func main() {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			if supervise {
-				for _, ws := range workspaces {
-					wsID := ws
-					sup := supervisor.New(store, reg, supervisor.Config{
-						WorkspaceID:       wsID,
-						RepoRoot:          repoRoot,
-						MCPURL:            "http://" + addr + "/mcp",
-						RunTimeout:        runTimeout,
-						WorktreeRetention: worktreeRetention,
-						TaskTokenSecret:   taskTokenSecret,
-					})
-					supMu.Lock()
-					sups[wsID] = sup
+			startedSup := make(map[string]bool)
+			startSupervisor := func(wsID string) {
+				if !supervise {
+					return
+				}
+				supMu.Lock()
+				if startedSup[wsID] {
 					supMu.Unlock()
-					go func() {
-						_ = sup.Run(ctx)
-					}()
+					return
+				}
+				startedSup[wsID] = true
+				sup := supervisor.New(store, reg, supervisor.Config{
+					WorkspaceID:       wsID,
+					RepoRoot:          repoRoot,
+					MCPURL:            "http://" + addr + "/mcp",
+					RunTimeout:        runTimeout,
+					WorktreeRetention: worktreeRetention,
+					TaskTokenSecret:   taskTokenSecret,
+				})
+				sups[wsID] = sup
+				supMu.Unlock()
+				go func() {
+					_ = sup.Run(ctx)
+				}()
+			}
+
+			if cloudURL == "" {
+				for _, ws := range workspaces {
+					startSupervisor(ws)
 				}
 			}
 
@@ -191,8 +239,16 @@ func main() {
 				if err != nil {
 					return err
 				}
-				for _, ws := range workspaces {
-					wsID := ws
+				startedSync := make(map[string]bool)
+				startSync := func(wsID string) {
+					wsMu.Lock()
+					if startedSync[wsID] {
+						wsMu.Unlock()
+						return
+					}
+					startedSync[wsID] = true
+					activeWS[wsID] = true
+					wsMu.Unlock()
 					syncClient := syncpkg.NewClient(store, syncpkg.ClientConfig{
 						CloudWSURL:  cloudURL,
 						PeerID:      "cloud",
@@ -211,6 +267,55 @@ func main() {
 						_ = syncClient.Run(ctx)
 					}()
 				}
+
+				hbClient := syncpkg.NewClient(store, syncpkg.ClientConfig{
+					CloudWSURL: cloudURL,
+					PeerID:     "cloud",
+					DeviceID:   nodeID,
+					PrivateKey: priv,
+					E2EKey:     e2eKey,
+				})
+				if autoDiscover {
+					if discovered, dErr := hbClient.DiscoverWorkspaces(ctx); dErr != nil {
+						slog.Warn("workspace auto-discovery failed; using fallback", "err", dErr, "fallback", workspaces)
+					} else if len(discovered) > 0 {
+						workspaces = discovered
+						wsMu.Lock()
+						activeWS = make(map[string]bool, len(discovered))
+						for _, ws := range discovered {
+							activeWS[ws] = true
+						}
+						wsMu.Unlock()
+						slog.Info("auto-discovered paired workspaces", "workspaces", discovered)
+					}
+				}
+				for _, ws := range workspaces {
+					startSupervisor(ws)
+					startSync(ws)
+				}
+				go func() {
+					hbTicker := time.NewTicker(25 * time.Second)
+					defer hbTicker.Stop()
+					_ = hbClient.SendHeartbeat(ctx, listActiveWS())
+					discoverTick := 0
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-hbTicker.C:
+							discoverTick++
+							if autoDiscover && discoverTick%2 == 0 {
+								if discovered, dErr := hbClient.DiscoverWorkspaces(ctx); dErr == nil {
+									for _, ws := range discovered {
+										startSupervisor(ws)
+										startSync(ws)
+									}
+								}
+							}
+							_ = hbClient.SendHeartbeat(ctx, listActiveWS())
+						}
+					}
+				}()
 			}
 
 			errCh := make(chan error, 1)
