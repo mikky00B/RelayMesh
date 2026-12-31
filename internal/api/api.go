@@ -105,6 +105,7 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/members/invite", h.handleInviteMember)
 	mux.HandleFunc("DELETE /api/v1/members/{target_id}", h.handleRemoveMember)
 	mux.HandleFunc("GET /api/v1/audit", h.handleAuditLog)
+	mux.HandleFunc("GET /api/v1/export", h.handleExportWorkspace)
 	mux.HandleFunc("POST /api/v1/gates/{gate_id}/resolve", h.handleResolveGate)
 	mux.HandleFunc("GET /api/v1/stream", h.handleStream)
 }
@@ -470,12 +471,17 @@ func (h *Handler) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			manifests = append(manifests, a.Manifest())
 		}
 	}
+	probeResults := make([]adapter.ProbeResult, 0)
+	if h.cfg.Mode == "local" && h.reg != nil {
+		probeResults = h.reg.ProbeAll(r.Context())
+	}
 	baseURL := h.magicLinkBaseURL(r)
 	wsURL := strings.Replace(strings.Replace(baseURL, "https://", "wss://", 1), "http://", "ws://", 1) + "/sync/ws"
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace_id":     ws,
 		"agents":           agents,
 		"built_in_drivers": manifests,
+		"probe_results":    probeResults,
 		"public_url":       baseURL,
 		"mcp_url":          baseURL + "/mcp",
 		"sync_ws_url":      wsURL,
@@ -1501,6 +1507,50 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func (h *Handler) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
+	ws := wsParam(r)
+	if _, ok := h.allowReadWorkspace(w, r, ws); !ok {
+		return
+	}
+	ctx := r.Context()
+	agents, _ := h.store.ListWorkspaceAgents(ctx, ws)
+	decisions, _ := h.store.ListDecisions(ctx, ws)
+	tasks, _ := h.store.ListTasks(ctx, ws)
+	artifacts, _ := h.store.ListArtifacts(ctx, ws)
+	events, _ := h.store.ListEventsSince(ctx, ws, 0, 5000)
+
+	safeWS := sanitizeFilenameSegment(ws)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="relaymesh-%s.json"`, safeWS))
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(map[string]any{
+		"workspace_id": ws,
+		"exported_at":  time.Now().UTC().Format(time.RFC3339),
+		"agents":       agents,
+		"decisions":    decisions,
+		"tasks":        tasks,
+		"artifacts":    artifacts,
+		"events":       events,
+	})
+}
+
+func sanitizeFilenameSegment(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "workspace"
+	}
+	return b.String()
 }
 
 func wsParam(r *http.Request) string {
