@@ -159,6 +159,23 @@ export interface WorkspaceToken {
   last_used_at?: string;
 }
 
+export interface DaemonPresence {
+  device_id: string;
+  workspaces: string[];
+  last_seen_at: string;
+  online: boolean;
+}
+
+export interface DecisionSummary {
+  decision_id: string;
+  scope: string;
+  statement: string;
+  rationale?: string;
+  supersedes_id?: string;
+  seq: number;
+  ts?: string;
+}
+
 export interface OverviewResponse {
   workspace_id: string;
   stats: {
@@ -176,6 +193,8 @@ export interface OverviewResponse {
   resolved_gates: GateSummary[];
   adapters: AdapterManifest[];
   workspace_agents?: WorkspaceAgent[];
+  decisions?: DecisionSummary[];
+  daemons?: DaemonPresence[];
   events: EventEnvelope[];
 }
 

@@ -19,17 +19,27 @@ import {
   MessageSquare,
   Plus,
   RotateCcw,
+  Send,
   ShieldAlert,
   UserCheck,
   X,
 } from 'lucide-react';
-import { cancelTask, completeTask, fetchTaskMessages, nudgeTask, reassignTask, retryTask } from '../api';
-import type { GateSummary, TaskMessage, TaskSummary, WorkspaceAgent } from '../types';
+import {
+  cancelTask,
+  completeTask,
+  fetchTaskMessages,
+  nudgeTask,
+  postTaskMessage,
+  reassignTask,
+  retryTask,
+} from '../api';
+import type { EventEnvelope, GateSummary, TaskMessage, TaskSummary, WorkspaceAgent } from '../types';
 
 interface Props {
   workspace: string;
   tasks: TaskSummary[];
   agents?: WorkspaceAgent[];
+  events?: EventEnvelope[];
   openGates: GateSummary[];
   onForkDebate: (taskId: string) => Promise<void> | void;
   onNewTask: () => void;
@@ -256,10 +266,18 @@ function layoutDAG(tasks: TaskSummary[]): Map<string, { x: number; y: number }> 
   return positions;
 }
 
+function formatHumanTime(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
 export function TaskDAG({
   workspace,
   tasks,
   agents = [],
+  events = [],
   openGates,
   onForkDebate,
   onNewTask,
@@ -275,6 +293,9 @@ export function TaskDAG({
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string>('');
   const [reassignTarget, setReassignTarget] = useState<string>('');
+  const [replyBody, setReplyBody] = useState<string>('');
+  const [replyPin, setReplyPin] = useState<boolean>(false);
+  const [sendingReply, setSendingReply] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string>('');
 
   const [messages, setMessages] = useState<TaskMessage[]>([]);
@@ -331,6 +352,36 @@ export function TaskDAG({
     () => (selectedTask ? openGates.filter((g) => g.task_id === selectedTask.task_id) : []),
     [openGates, selectedTask]
   );
+
+  const taskTimeline = useMemo(() => {
+    if (!selectedTaskId) return [];
+    return events
+      .filter((e) => e.task_id === selectedTaskId || (e.payload && e.payload.task_id === selectedTaskId))
+      .slice(-12);
+  }, [events, selectedTaskId]);
+
+  const handleSendReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (readOnly || !workspace || !selectedTaskId || !replyBody.trim() || sendingReply) return;
+    setSendingReply(true);
+    setActionError('');
+    try {
+      await postTaskMessage(selectedTaskId, {
+        workspace_id: workspace,
+        body: replyBody.trim(),
+        pin_decision: replyPin,
+        decision_scope: 'task',
+      });
+      setReplyBody('');
+      setReplyPin(false);
+      onNotify?.(replyPin ? 'Posted reply and pinned decision' : 'Posted reply to task thread');
+      await Promise.all([loadMessages(workspace, selectedTaskId), onRefresh?.()]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to post message');
+    } finally {
+      setSendingReply(false);
+    }
+  };
 
   const { nodes, edges } = useMemo(() => {
     const positions = layoutDAG(tasks);
@@ -670,6 +721,27 @@ export function TaskDAG({
               </div>
             )}
 
+            {/* Per-Task Lifecycle Timeline */}
+            {taskTimeline.length > 0 && (
+              <div className="space-y-2 pt-1 border-t border-zinc-800/80">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-zinc-300">Task Timeline</span>
+                  <span className="font-mono text-[10px] text-zinc-500">{taskTimeline.length} events</span>
+                </div>
+                <ol className="space-y-1.5 max-h-36 overflow-auto pr-0.5 border-l border-zinc-800 pl-3 ml-1">
+                  {taskTimeline.map((ev) => (
+                    <li key={ev.event_id} className="text-[10px] leading-snug">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-zinc-200 truncate">{ev.type}</span>
+                        <span className="text-zinc-500 shrink-0 tabular-nums">{formatHumanTime(ev.ts) || `#${ev.seq}`}</span>
+                      </div>
+                      <div className="text-zinc-500 truncate">{ev.actor?.id}</div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+
             {/* Live Task Thread Viewer */}
             <div className="space-y-2 pt-1 border-t border-zinc-800/80">
               <div className="flex items-center justify-between gap-2">
@@ -716,7 +788,9 @@ export function TaskDAG({
                               T0
                             </span>
                           )}
-                          <span className="font-mono text-zinc-500 tabular-nums">#{msg.seq}</span>
+                          <span className="font-mono text-zinc-500 tabular-nums">
+                            {formatHumanTime(msg.ts) ? `${formatHumanTime(msg.ts)} · #${msg.seq}` : `#${msg.seq}`}
+                          </span>
                         </div>
                       </div>
                       <p className="text-[11px] text-zinc-200 leading-relaxed whitespace-pre-wrap break-words">
@@ -738,6 +812,37 @@ export function TaskDAG({
                     </div>
                   ))}
                 </div>
+              )}
+
+              {!readOnly && (
+                <form onSubmit={(e) => void handleSendReply(e)} className="space-y-1.5 pt-1">
+                  <textarea
+                    rows={2}
+                    value={replyBody}
+                    onChange={(e) => setReplyBody(e.target.value)}
+                    placeholder="Post a note, decision, or follow-up…"
+                    className="w-full rounded-lg border border-zinc-700 bg-[#09090b] px-2.5 py-2 text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 resize-none"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-[10px] text-zinc-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={replyPin}
+                        onChange={(e) => setReplyPin(e.target.checked)}
+                        className="rounded border-zinc-600"
+                      />
+                      <span>Pin as decision</span>
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={!replyBody.trim() || sendingReply}
+                      className="rm-btn inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Send className="h-3 w-3" aria-hidden="true" />
+                      <span>{sendingReply ? 'Sending…' : 'Send'}</span>
+                    </button>
+                  </div>
+                </form>
               )}
             </div>
           </div>

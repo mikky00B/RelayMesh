@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { CheckCircle2, PauseCircle, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
-import type { GateSummary } from '../types';
+import type { GateSummary, TaskSummary } from '../types';
 
 interface Props {
   openGates: GateSummary[];
   resolvedGates: GateSummary[];
+  tasks?: TaskSummary[];
   readOnly?: boolean;
   onResolve: (
     gateId: string,
@@ -24,7 +25,7 @@ const REASON_LABELS: Record<string, string> = {
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
-export function GateInbox({ openGates, resolvedGates, readOnly, onResolve }: Props) {
+export function GateInbox({ openGates, resolvedGates, tasks = [], readOnly, onResolve }: Props) {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -72,6 +73,7 @@ export function GateInbox({ openGates, resolvedGates, readOnly, onResolve }: Pro
           <div className="grid gap-3.5">
             {openGates.map((g) => {
               const sourceIds = Array.from(new Set(g.summary.match(UUID_RE) ?? []));
+              const linkedTask = tasks.find((t) => t.task_id === g.task_id);
               const isBusy = busyId === g.gate_id || Boolean(readOnly);
               const roTitle = readOnly ? 'Read-only demo — sign in to resolve gates' : undefined;
               return (
@@ -103,6 +105,22 @@ export function GateInbox({ openGates, resolvedGates, readOnly, onResolve }: Pro
                     <p className="text-sm text-zinc-200 leading-relaxed max-w-[78ch]">
                       {g.summary}
                     </p>
+                    {linkedTask && (
+                      <div className="rounded-lg border border-zinc-800 bg-[#09090b] px-3 py-2.5 text-xs space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-zinc-100">{linkedTask.title}</span>
+                          <span className="font-mono text-[10px] text-emerald-300">
+                            seat: {linkedTask.assigned_agent || linkedTask.contract?.preferred_agent || 'unassigned'}
+                          </span>
+                        </div>
+                        {linkedTask.contract?.goal && (
+                          <p className="text-[11px] text-zinc-400 leading-relaxed">{linkedTask.contract.goal}</p>
+                        )}
+                        <p className="text-[10px] text-zinc-500 pt-0.5">
+                          Approve resumes execution with your note. Reject pauses the action and keeps the task gated.
+                        </p>
+                      </div>
+                    )}
                     {sourceIds.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
                         <span className="text-[11px] text-zinc-500">Source events:</span>

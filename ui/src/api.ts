@@ -2,6 +2,7 @@ import type {
   AgentsResponse,
   ArtifactVersion,
   AuthStatus,
+  DecisionSummary,
   OAuthGrant,
   OverviewResponse,
   TaskMessage,
@@ -172,6 +173,52 @@ export async function fetchTaskMessages(workspace: string, taskId: string): Prom
   const data = (await res.json()) as TaskMessage[] | { messages?: TaskMessage[] };
   if (Array.isArray(data)) return data;
   return data.messages ?? [];
+}
+
+export async function postTaskMessage(
+  taskId: string,
+  payload: {
+    workspace_id: string;
+    body: string;
+    author_id?: string;
+    pin_decision?: boolean;
+    decision_scope?: string;
+    rationale?: string;
+  }
+): Promise<{ ok: boolean; message_id: string }> {
+  const res = await fetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/messages`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function pinDecision(payload: {
+  workspace_id: string;
+  scope: string;
+  statement: string;
+  rationale?: string;
+  supersedes_id?: string;
+}): Promise<DecisionSummary> {
+  const res = await fetch('/api/v1/decisions', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function unpinDecision(workspace: string, decisionId: string): Promise<void> {
+  const res = await fetch(
+    `/api/v1/decisions/${encodeURIComponent(decisionId)}?workspace=${encodeURIComponent(workspace)}`,
+    { method: 'DELETE', credentials: 'same-origin' }
+  );
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
 }
 
 export async function completeTask(

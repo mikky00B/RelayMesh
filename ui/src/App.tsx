@@ -22,8 +22,10 @@ import {
   fetchWorkspaces,
   forkTask,
   logoutOperator,
+  pinDecision,
   resolveGate,
   seedDemoWorkspace,
+  unpinDecision,
 } from './api';
 import { LoginView } from './components/LoginView';
 import type { AuthStatus, OverviewResponse, WorkspaceItem } from './types';
@@ -43,6 +45,23 @@ function normalizeRoute(pathname: string): '/' | '/demo' | '/app' {
   if (pathname.startsWith('/demo')) return '/demo';
   if (pathname.startsWith('/app')) return '/app';
   return '/';
+}
+
+function readWorkspaceParam(): string {
+  try {
+    return new URLSearchParams(window.location.search).get('workspace') || '';
+  } catch {
+    return '';
+  }
+}
+
+function readTabParam(): TabKey | null {
+  try {
+    const t = new URLSearchParams(window.location.search).get('tab') || '';
+    return TAB_ORDER.includes(t as TabKey) ? (t as TabKey) : null;
+  } catch {
+    return null;
+  }
 }
 
 function readMagicParam(): string {
@@ -96,9 +115,14 @@ export default function App() {
 
   const [workspaceItems, setWorkspaceItems] = useState<WorkspaceItem[]>([]);
   const [workspace, setWorkspace] = useState<string>(() =>
-    normalizeRoute(window.location.pathname) === '/demo' ? 'demo' : ''
+    normalizeRoute(window.location.pathname) === '/demo' ? 'demo' : readWorkspaceParam()
   );
-  const [tab, setTab] = useState<TabKey>('dag');
+  const [tab, setTab] = useState<TabKey>(() => readTabParam() ?? 'dag');
+  const [pinStatement, setPinStatement] = useState('');
+  const [pinScope, setPinScope] = useState('workspace');
+  const [pinRationale, setPinRationale] = useState('');
+  const [pinOpen, setPinOpen] = useState(false);
+  const [pinning, setPinning] = useState(false);
   const [data, setData] = useState<OverviewResponse | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [error, setError] = useState('');
@@ -142,7 +166,14 @@ export default function App() {
     const onPop = () => {
       const next = normalizeRoute(window.location.pathname);
       setRoute(next);
-      if (next === '/demo') setWorkspace('demo');
+      if (next === '/demo') {
+        setWorkspace('demo');
+      } else if (next === '/app') {
+        const ws = readWorkspaceParam();
+        if (ws) setWorkspace(ws);
+        const t = readTabParam();
+        if (t) setTab(t);
+      }
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
@@ -156,8 +187,10 @@ export default function App() {
         const wsRes = await fetchWorkspaces();
         setWorkspaceItems(wsRes.workspace_items);
         if (normalizeRoute(window.location.pathname) === '/app') {
+          const urlWS = readWorkspaceParam();
           setWorkspace((prev) => {
             if (preferredWS) return preferredWS;
+            if (urlWS && wsRes.workspaces.includes(urlWS)) return urlWS;
             if (prev && prev !== 'demo' && wsRes.workspaces.includes(prev)) return prev;
             if (st.default_workspace) return st.default_workspace;
             if (wsRes.workspaces.length > 0) return wsRes.workspaces[0];
@@ -201,6 +234,61 @@ export default function App() {
   const isReadOnlyDemo = route === '/demo' && (isUnauthLocked || isMember);
   const fallbackWS = isMember ? authStatus?.default_workspace || workspaceItems[0]?.workspace_id || '' : 'default';
   const activeWorkspace = route === '/demo' ? demoWorkspace : workspace || fallbackWS;
+
+  // Keep /app URL deep-link synced with the active workspace (and avoid overwriting OAuth ?next=).
+  useEffect(() => {
+    if (route !== '/app' || !activeWorkspace || oauthNext) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('magic') || params.get('next')) return;
+      if (params.get('workspace') !== activeWorkspace) {
+        params.set('workspace', activeWorkspace);
+        window.history.replaceState({}, '', `/app?${params.toString()}`);
+      }
+    } catch {
+      // Ignore URL sync errors
+    }
+  }, [route, activeWorkspace, oauthNext]);
+
+  const onlineDaemons = data?.daemons ?? [];
+  const pushSeats = (data?.workspace_agents ?? []).filter((a) => a.wake_mode !== 'pull_mcp_only');
+  const showMissingDaemonWarning =
+    authStatus?.mode === 'cloud' && pushSeats.length > 0 && onlineDaemons.length === 0 && !isReadOnlyDemo;
+  const decisions = data?.decisions ?? [];
+
+  const handlePinDecision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isReadOnlyDemo || !activeWorkspace || !pinStatement.trim() || pinning) return;
+    setPinning(true);
+    try {
+      await pinDecision({
+        workspace_id: activeWorkspace,
+        scope: pinScope,
+        statement: pinStatement.trim(),
+        rationale: pinRationale.trim() || undefined,
+      });
+      setPinStatement('');
+      setPinRationale('');
+      setPinOpen(false);
+      notify('Pinned decision');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to pin decision');
+    } finally {
+      setPinning(false);
+    }
+  };
+
+  const handleUnpinDecision = async (decisionId: string) => {
+    if (isReadOnlyDemo || !activeWorkspace) return;
+    try {
+      await unpinDecision(activeWorkspace, decisionId);
+      notify('Unpinned decision');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to unpin decision');
+    }
+  };
   const needsLogin = route === '/app' && isUnauthLocked;
   const shouldLoadDashboard =
     authLoaded &&
@@ -697,6 +785,131 @@ export default function App() {
           ))}
         </section>
 
+        {/* Daemon Presence & Missing-Daemon Warning */}
+        {shouldLoadDashboard && (onlineDaemons.length > 0 || showMissingDaemonWarning) && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onlineDaemons.length > 0 ? (
+              <div className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-200">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 rm-live-dot" aria-hidden="true" />
+                <span>
+                  Daemon online ·{' '}
+                  <strong className="font-mono text-emerald-100">
+                    {onlineDaemons.map((d) => d.device_id).join(', ')}
+                  </strong>
+                </span>
+              </div>
+            ) : (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 w-full rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200"
+              >
+                <span>
+                  No local daemon is currently serving this workspace — push seats (
+                  <code className="font-mono text-amber-100">
+                    {pushSeats.map((s) => s.agent_id).join(', ')}
+                  </code>
+                  ) will not wake automatically until a daemon connects.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTab('agents')}
+                  className="rm-btn rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25 cursor-pointer shrink-0"
+                >
+                  Open Agents &amp; Connect
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Pinned Decisions Bar */}
+        {shouldLoadDashboard && (decisions.length > 0 || !isReadOnlyDemo) && (
+          <section className="rounded-xl border border-zinc-800/90 bg-[#111114]/80 px-4 py-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                <span>Pinned Decisions</span>
+                <span className="rounded-full bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                  {decisions.length}
+                </span>
+              </div>
+              {!isReadOnlyDemo && (
+                <button
+                  type="button"
+                  onClick={() => setPinOpen((v) => !v)}
+                  className="rm-btn inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-[#18181b] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-[#222226] cursor-pointer"
+                >
+                  <Plus className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                  <span>{pinOpen ? 'Close' : 'Pin Decision'}</span>
+                </button>
+              )}
+            </div>
+
+            {pinOpen && !isReadOnlyDemo && (
+              <form onSubmit={(e) => void handlePinDecision(e)} className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-1">
+                <select
+                  aria-label="Decision scope"
+                  value={pinScope}
+                  onChange={(e) => setPinScope(e.target.value)}
+                  className="md:col-span-2 rounded-lg border border-zinc-700 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-emerald-500"
+                >
+                  <option value="workspace">workspace</option>
+                  <option value="architecture">architecture</option>
+                  <option value="process">process</option>
+                </select>
+                <input
+                  required
+                  value={pinStatement}
+                  onChange={(e) => setPinStatement(e.target.value)}
+                  placeholder="Decision statement (e.g. Ship API v2 behind feature flag)"
+                  className="md:col-span-5 rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                />
+                <input
+                  value={pinRationale}
+                  onChange={(e) => setPinRationale(e.target.value)}
+                  placeholder="Optional rationale"
+                  className="md:col-span-3 rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                />
+                <button
+                  type="submit"
+                  disabled={pinning || !pinStatement.trim()}
+                  className="md:col-span-2 rm-btn rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                >
+                  {pinning ? 'Pinning…' : 'Save Pin'}
+                </button>
+              </form>
+            )}
+
+            {decisions.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {decisions.map((d) => (
+                  <div
+                    key={d.decision_id}
+                    className="inline-flex items-start gap-2 rounded-lg border border-zinc-800 bg-[#09090b] px-3 py-1.5 text-[11px] max-w-full"
+                  >
+                    <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300 shrink-0">
+                      {d.scope}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-zinc-100 font-medium break-words">{d.statement}</div>
+                      {d.rationale && <div className="text-[10px] text-zinc-500 break-words">{d.rationale}</div>}
+                    </div>
+                    {!isReadOnlyDemo && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUnpinDecision(d.decision_id)}
+                        aria-label={`Unpin decision ${d.statement}`}
+                        className="text-zinc-500 hover:text-red-300 cursor-pointer shrink-0 ml-1"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
         {/* Segmented View Tabs */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/90 pb-3">
           <nav
@@ -756,6 +969,7 @@ export default function App() {
                 workspace={activeWorkspace}
                 tasks={data?.tasks ?? []}
                 agents={data?.workspace_agents ?? []}
+                events={data?.events ?? []}
                 openGates={data?.open_gates ?? []}
                 onForkDebate={handleForkDebate}
                 onNewTask={openNewTaskModal}
@@ -770,6 +984,7 @@ export default function App() {
               <GateInbox
                 openGates={data?.open_gates ?? []}
                 resolvedGates={data?.resolved_gates ?? []}
+                tasks={data?.tasks ?? []}
                 onResolve={handleResolveGate}
                 readOnly={isReadOnlyDemo}
               />

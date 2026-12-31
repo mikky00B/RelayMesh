@@ -62,12 +62,21 @@ const PRESETS: Omit<WorkspaceAgent, 'workspace_id' | 'created_at'>[] = [
   },
   {
     agent_id: 'muse',
-    display_name: 'Muse AI',
+    display_name: 'Muse Code CLI (local)',
     driver: 'muse',
     wake_mode: 'push_cli',
     trust_tier: 'T1_SANDBOXED',
-    role_prompt: 'Product strategy, planning specs, and UX copy review.',
+    role_prompt: 'Local CLI agent for product strategy, planning specs, and code edits.',
     capabilities: ['planning', 'reasoning', 'code_edit'],
+  },
+  {
+    agent_id: 'web-manager',
+    display_name: 'Web Manager (pull-only)',
+    driver: 'mcp-generic',
+    wake_mode: 'pull_mcp_only',
+    trust_tier: 'T0_UNTRUSTED',
+    role_prompt: 'Pull-only web planner or manager connected over remote MCP. Checks tasks when opened.',
+    capabilities: ['mcp', 'planning', 'review'],
   },
   {
     agent_id: 'chatgpt-web',
@@ -308,7 +317,7 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
   const syncWSURL = meta?.sync_ws_url || 'wss://relaymesh.example.com/sync/ws';
   const mcpURL = meta?.mcp_url || 'https://relaymesh.example.com/mcp';
   const keygenCmd = 'relayd sync keygen';
-  const serveCmd = `relayd serve --supervise --repo . --workspace ${workspace} --cloud-url ${syncWSURL}`;
+  const serveCmd = `relayd serve --supervise --repo . --workspaces auto --cloud-url ${syncWSURL}`;
   const displayTok = revealedToken || 'rmtk_YOUR_WORKSPACE_TOKEN';
   const mcpConfigJSON = JSON.stringify(
     {
