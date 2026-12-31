@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,9 +12,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 
@@ -23,6 +26,7 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/demo"
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
 	"github.com/mikky00B/RelayMesh/internal/scaffold"
+	"github.com/mikky00B/RelayMesh/internal/security"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
 	"github.com/mikky00B/RelayMesh/internal/supervisor"
 	syncpkg "github.com/mikky00B/RelayMesh/internal/sync"
@@ -109,36 +113,42 @@ func main() {
 				}
 			}
 
+			taskTokenSecret := make([]byte, 32)
+			if _, err := rand.Read(taskTokenSecret); err != nil {
+				return fmt.Errorf("generate task token secret: %w", err)
+			}
+
+			var supMu sync.RWMutex
+			sups := make(map[string]*supervisor.Supervisor, len(workspaces))
+
 			reg := adapters.DefaultRegistry()
 			mux := http.NewServeMux()
-			mux.Handle("/mcp", mcpHandler)
+			mux.Handle("/mcp", optionalTaskTokenMiddleware(taskTokenSecret, mcpHandler))
 			api.NewWithConfig(store, reg, api.Config{
 				AuthPassword:  uiPassword,
 				Mode:          "local",
 				DemoWorkspace: "demo",
+				OnNudge: func(wsID, taskID string) {
+					supMu.RLock()
+					sup := sups[wsID]
+					supMu.RUnlock()
+					if sup != nil {
+						sup.MarkDone(taskID)
+					}
+				},
 			}).Mount(mux)
 			a2a.NewGateway(store, "http://"+addr, primaryWorkspace).Mount(mux)
 			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-				ws := r.URL.Query().Get("workspace")
-				if ws == "" {
-					ws = primaryWorkspace
-				}
-				stats, err := store.WorkspaceStats(r.Context(), ws)
 				w.Header().Set("Content-Type", "application/json")
-				if err != nil {
-					w.WriteHeader(http.StatusInternalServerError)
-					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				if _, err := store.WorkspaceStats(r.Context(), primaryWorkspace); err != nil {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "service": "relayd"})
 					return
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok":          true,
-					"server":      mcpserver.ServerName,
-					"version":     mcpserver.ServerVersion,
-					"workspace":   primaryWorkspace,
-					"workspaces":  workspaces,
-					"supervising": supervise,
-					"cloud_sync":  cloudURL != "",
-					"stats":       stats,
+					"ok":         true,
+					"service":    "relayd",
+					"workspaces": workspaces,
 				})
 			})
 			mux.Handle("/", webui.Handler())
@@ -161,7 +171,11 @@ func main() {
 						MCPURL:            "http://" + addr + "/mcp",
 						RunTimeout:        runTimeout,
 						WorktreeRetention: worktreeRetention,
+						TaskTokenSecret:   taskTokenSecret,
 					})
+					supMu.Lock()
+					sups[wsID] = sup
+					supMu.Unlock()
 					go func() {
 						_ = sup.Run(ctx)
 					}()
@@ -404,6 +418,36 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func optionalTaskTokenMiddleware(secret []byte, next http.Handler) http.Handler {
+	verifier := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+		claims, err := security.VerifyTaskToken(secret, token)
+		if err != nil {
+			return nil, auth.ErrInvalidToken
+		}
+		return &auth.TokenInfo{
+			Scopes:     []string{"mcp:tools"},
+			Expiration: time.Unix(claims.ExpiresAt, 0),
+			UserID:     claims.AgentID,
+			Extra: map[string]any{
+				"workspace_id": claims.WorkspaceID,
+				"task_id":      claims.TaskID,
+				"agent_id":     claims.AgentID,
+			},
+		}, nil
+	}
+	protected := auth.RequireBearerToken(verifier, &auth.RequireBearerTokenOptions{
+		Scopes: []string{"mcp:tools"},
+	})(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(authHdr, "Bearer "+security.TaskTokenPrefix) {
+			protected.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func parseWorkspaceList(single, multi string) []string {

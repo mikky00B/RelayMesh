@@ -33,16 +33,10 @@ Every actor and artifact carries one of three monotonic trust tiers:
   - `member` requests are strictly scoped to workspaces owned in `user_workspaces` (plus read-only `GET` access to `/demo`); reading or mutating `default`, `/demo` writes, or another user's workspace returns `403 Forbidden` across all REST endpoints (including task thread messages, manual task completion, and task retry) and all 12 MCP tools (`WorkspaceAuthorizer`).
   - Optional `RELAYCLOUD_ADMIN_EMAIL` and `RELAYCLOUD_UI_PASSWORD` provide operator/admin access.
 
-## Scoped Per-Task Tokens (`internal/security/tokens.go`)
+## Scoped Per-Task Tokens (`internal/security/task_token.go`, `internal/security/tokens.go`)
 
-`TokenManager` mints short-lived HMAC-SHA256 tokens (`rmt_<payload>.<sig>`) bound strictly to:
-- `sub` (agent subject)
-- `ws` (workspace ID)
-- `tid` (task ID)
-- `tier` (trust tier)
-- `exp` (expiration timestamp, default 30m)
-
-Verification rejects mismatched workspace/task scopes, expired tokens, and tampered signatures using constant-time `hmac.Equal`.
+- `relayd serve` generates an ephemeral 32-byte HMAC secret at startup. Every wake-up dispatched by the supervisor carries a short-lived HMAC-SHA256 task token (`rmtt_<payload>.<sig>`) bound to `(workspace_id, task_id, agent_id, exp)`. When presented as `Authorization: Bearer rmtt_...` on local `/mcp`, middleware verifies the signature and expiry using `hmac.Equal` and enforces the token's workspace scope across all 12 MCP tools.
+- `TokenManager` (`internal/security/tokens.go`) also provides general HMAC-SHA256 tokens (`rmt_<payload>.<sig>`) bound to `sub`, `ws`, `tid`, `tier`, and `exp`.
 
 ## Prompt-Injection Schema Sanitizer (`internal/security/sanitizer.go`)
 
@@ -58,8 +52,10 @@ Before `T0_UNTRUSTED` JSON outputs cross into privileged steps, `SanitizeJSON`:
 - **Optional AES-256-GCM E2E encryption** (`--sync-e2e-key`) encrypts event payloads end-to-end before leaving the local daemon.
 - **Interactive OAuth 2.1 + PKCE (S256) Consent & Workspace Scoping** (`RFC 9728` / `RFC 8414` / `RFC 8707`):
   - Unauthenticated `/oauth/authorize` requests redirect to `/app?next=/oauth/authorize...` (validated strictly against same-origin `/oauth/authorize` prefix to prevent open redirects).
-  - Authenticated users approve or deny access on a CSRF-protected (`X-Frame-Options: DENY`) consent screen and bind the grant either to a single workspace or to all workspaces they own.
+  - Authenticated users approve or deny access on a CSRF-protected (`X-Frame-Options: DENY`) consent screen and bind the grant either to one or more specific workspaces (checkbox selector) or to all workspaces they own.
   - Clients persist in `oauth_clients`; **SHA-256 hashes** of 24h access tokens (`rmat_...`) and 90-day rotating refresh tokens (`rmrt_...`) persist in `oauth_tokens` along with bound `user_id` and `workspace_id`, and reused rotated refresh tokens are rejected (`400`).
+  - Active OAuth grants can be inspected (with expiry status) and revoked immediately from **Agents & Connect** (`GET/DELETE /api/v1/oauth/grants`), reading directly from the database so revocations take effect without waiting for cache expiration.
+- **Public Health Probes (`/healthz`):** both `relay-cloud` and `relayd` expose liveness-only responses (`{"ok":true,"service":"..."}`) without leaking workspace event counts or internal diagnostics.
 - **Scoped Workspace MCP Tokens (`rmtk_...`):** shown once at creation, stored as SHA-256 hashes in `workspace_tokens`, enforced on every MCP tool invocation so tokens cannot read or mutate other tenants' workspaces, and revocable per workspace from **Agents & Connect**.
 - **Stdio cleanliness:** `relayd mcp` and external adapters log strictly to `stderr`; never emit diagnostics to `stdout`.
 
