@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,6 +28,7 @@ import (
 	"github.com/mikky00B/RelayMesh/internal/mcpserver"
 	"github.com/mikky00B/RelayMesh/internal/scaffold"
 	"github.com/mikky00B/RelayMesh/internal/security"
+	"github.com/mikky00B/RelayMesh/internal/service"
 	"github.com/mikky00B/RelayMesh/internal/store/sqlite"
 	"github.com/mikky00B/RelayMesh/internal/supervisor"
 	syncpkg "github.com/mikky00B/RelayMesh/internal/sync"
@@ -518,6 +520,77 @@ func main() {
 	}
 	statusCmd.Flags().StringVar(&workspace, "workspace", "default", "Workspace ID")
 	root.AddCommand(statusCmd)
+
+	var svcOS, svcRepo, svcCloudURL, svcWorkspaces, svcAddr string
+	var svcRunTimeout, svcWorktreeRetention time.Duration
+	svcCmd := &cobra.Command{
+		Use:   "service",
+		Short: "Render or install relayd as a background OS service (systemd, launchd, Windows Task Scheduler)",
+	}
+	bindServiceFlags := func(c *cobra.Command) {
+		c.Flags().StringVar(&svcOS, "os", runtime.GOOS, "Target OS (linux|darwin|windows)")
+		c.Flags().StringVar(&svcRepo, "repo", "", "Git repository root for isolated worktree sandboxes")
+		c.Flags().StringVar(&svcCloudURL, "cloud-url", "", "Outbound relay-cloud WebSocket URL")
+		c.Flags().StringVar(&svcWorkspaces, "workspaces", "auto", "Workspace IDs or 'auto'")
+		c.Flags().StringVar(&svcAddr, "addr", "127.0.0.1:4310", "Local HTTP/MCP listen address")
+		c.Flags().DurationVar(&svcRunTimeout, "run-timeout", 30*time.Minute, "Max duration for an acked autonomous agent run")
+		c.Flags().DurationVar(&svcWorktreeRetention, "worktree-retention", supervisor.DefaultWorktreeRetention, "Retention duration before inactive git worktrees are auto-pruned")
+	}
+	buildServiceConfig := func() service.Config {
+		repo := svcRepo
+		if repo != "" {
+			if abs, err := filepath.Abs(repo); err == nil {
+				repo = abs
+			}
+		}
+		return service.Config{
+			RepoRoot:          repo,
+			CloudURL:          svcCloudURL,
+			Workspaces:        svcWorkspaces,
+			Addr:              svcAddr,
+			RunTimeout:        svcRunTimeout,
+			WorktreeRetention: svcWorktreeRetention,
+			Supervise:         true,
+		}
+	}
+	svcRenderCmd := &cobra.Command{
+		Use:   "render",
+		Short: "Print the generated OS service definition and install commands",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			spec, err := service.Render(svcOS, buildServiceConfig())
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stdout, "# Target OS: %s\n# Service file: %s\n\n%s\n", spec.OS, spec.FilePath, spec.Content)
+			fmt.Fprintln(os.Stdout, "# Install commands:")
+			for _, cmdLine := range spec.InstallCommands {
+				fmt.Fprintf(os.Stdout, "  %s\n", cmdLine)
+			}
+			if spec.Notes != "" {
+				fmt.Fprintf(os.Stdout, "\n# Note: %s\n", spec.Notes)
+			}
+			return nil
+		},
+	}
+	bindServiceFlags(svcRenderCmd)
+	svcInstallCmd := &cobra.Command{
+		Use:   "install",
+		Short: "Write and enable the relayd background service for the current user",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			spec, err := service.Install(svcOS, buildServiceConfig())
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stdout, "Installed %s service (%s)\nFile: %s\n", spec.OS, spec.ServiceName, spec.FilePath)
+			if spec.Notes != "" {
+				fmt.Fprintf(os.Stdout, "Note: %s\n", spec.Notes)
+			}
+			return nil
+		},
+	}
+	bindServiceFlags(svcInstallCmd)
+	svcCmd.AddCommand(svcRenderCmd, svcInstallCmd)
+	root.AddCommand(svcCmd)
 
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
