@@ -16,11 +16,13 @@ import {
   deleteToken,
   fetchAgents,
   fetchDevices,
+  fetchOAuthGrants,
   fetchTokens,
   registerDevice,
+  revokeOAuthGrant,
   saveAgent,
 } from '../api';
-import type { AgentsResponse, UserDevice, WorkspaceAgent, WorkspaceToken } from '../types';
+import type { AgentsResponse, OAuthGrant, UserDevice, WorkspaceAgent, WorkspaceToken } from '../types';
 
 interface Props {
   workspace: string;
@@ -114,6 +116,7 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
   const [meta, setMeta] = useState<AgentsResponse | null>(null);
   const [tokens, setTokens] = useState<WorkspaceToken[]>([]);
   const [devices, setDevices] = useState<UserDevice[]>([]);
+  const [grants, setGrants] = useState<OAuthGrant[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [agentId, setAgentId] = useState('');
@@ -121,6 +124,8 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
   const [driver, setDriver] = useState('codex');
   const [trustTier, setTrustTier] = useState('T1_SANDBOXED');
   const [rolePrompt, setRolePrompt] = useState('');
+  const [command, setCommand] = useState('');
+  const [webhookUrl, setWebhookUrl] = useState('');
   const [savingAgent, setSavingAgent] = useState(false);
 
   const [deviceKey, setDeviceKey] = useState('');
@@ -137,15 +142,18 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
       const agentsRes = await fetchAgents(workspace);
       setMeta(agentsRes);
       if (!readOnly) {
-        const [toks, devs] = await Promise.all([
+        const [toks, devs, oauthGrants] = await Promise.all([
           fetchTokens(workspace).catch(() => []),
           fetchDevices().catch(() => []),
+          fetchOAuthGrants().catch(() => []),
         ]);
         setTokens(toks);
         setDevices(devs);
+        setGrants(oauthGrants);
       } else {
         setTokens([]);
         setDevices([]);
+        setGrants([]);
       }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to load agents');
@@ -176,19 +184,30 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
     setSavingAgent(true);
     try {
       const drv = meta?.built_in_drivers.find((d) => d.id === driver);
+      const effectiveWake = webhookUrl.trim()
+        ? 'push_webhook'
+        : driver === 'custom-webhook'
+          ? 'push_webhook'
+          : driver === 'custom-cli'
+            ? 'push_cli'
+            : drv?.wake_mode || 'pull_mcp_only';
       await saveAgent({
         workspace_id: workspace,
         agent_id: agentId.trim().toLowerCase(),
         display_name: displayName.trim() || agentId.trim(),
         driver,
-        wake_mode: drv?.wake_mode || 'pull_mcp_only',
+        wake_mode: effectiveWake,
         trust_tier: trustTier,
         role_prompt: rolePrompt.trim(),
         capabilities: drv?.capabilities || [],
+        command: command.trim() || undefined,
+        webhook_url: webhookUrl.trim() || undefined,
       });
       setAgentId('');
       setDisplayName('');
       setRolePrompt('');
+      setCommand('');
+      setWebhookUrl('');
       onNotify('Saved agent seat');
       await loadAll();
       onChanged?.();
@@ -265,6 +284,24 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to revoke token');
     }
+  };
+
+  const handleRevokeGrant = async (clientId: string) => {
+    if (readOnly) return;
+    try {
+      await revokeOAuthGrant(clientId);
+      onNotify('Revoked OAuth client grant');
+      await loadAll();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to revoke OAuth grant');
+    }
+  };
+
+  const formatTimestamp = (iso?: string) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   };
 
   const configured = meta?.agents ?? [];
@@ -353,8 +390,14 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-semibold text-zinc-100">{a.display_name}</span>
                       <code className="text-[11px] font-mono text-emerald-400">{a.agent_id}</code>
-                      <span className="rounded-full border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
-                        {a.wake_mode}
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                          a.wake_mode === 'pull_mcp_only'
+                            ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                            : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                        }`}
+                      >
+                        {a.wake_mode === 'pull_mcp_only' ? 'pull-only — checks when opened' : `push — auto-wake (${a.wake_mode})`}
                       </span>
                       <span
                         className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
@@ -410,6 +453,8 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
                   <option value="zcode">zcode (push_cli)</option>
                   <option value="muse">muse (push_cli)</option>
                   <option value="mcp-generic">mcp-generic (pull_mcp_only)</option>
+                  <option value="custom-cli">custom-cli (push_cli)</option>
+                  <option value="custom-webhook">custom-webhook (push_webhook)</option>
                 </select>
                 <select
                   value={trustTier}
@@ -420,6 +465,21 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
                   <option value="T0_UNTRUSTED">T0_UNTRUSTED</option>
                   <option value="T2_PRIVILEGED">T2_PRIVILEGED</option>
                 </select>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  value={command}
+                  onChange={(e) => setCommand(e.target.value)}
+                  placeholder="Optional wake command (e.g. my-agent run)"
+                  className="rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                />
+                <input
+                  type="url"
+                  value={webhookUrl}
+                  onChange={(e) => setWebhookUrl(e.target.value)}
+                  placeholder="Optional wake webhook URL (https://...)"
+                  className="rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500"
+                />
               </div>
               <div className="flex flex-col sm:flex-row gap-3">
                 <input
@@ -501,7 +561,10 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
                     <div key={d.device_id} className="px-3 py-2 flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <div className="font-mono text-[11px] text-zinc-100 truncate">{d.device_id}</div>
-                        <div className="text-[10px] text-zinc-500 truncate">{d.label}</div>
+                        <div className="text-[10px] text-zinc-500 truncate">
+                          {d.label}
+                          {d.last_used_at ? ` · last seen ${formatTimestamp(d.last_used_at)}` : ' · never connected'}
+                        </div>
                       </div>
                       <button
                         type="button"
@@ -589,7 +652,10 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
                   <div key={t.token_id} className="px-3 py-2 flex items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="text-xs text-zinc-100 truncate">{t.name}</div>
-                      <div className="font-mono text-[10px] text-zinc-500">{t.token_prefix}</div>
+                      <div className="font-mono text-[10px] text-zinc-500">
+                        {t.token_prefix}
+                        {t.last_used_at ? ` · used ${formatTimestamp(t.last_used_at)}` : ' · unused'}
+                      </div>
                     </div>
                     <button
                       type="button"
@@ -601,6 +667,40 @@ export function AgentsPanel({ workspace, readOnly = false, onChanged, onNotify, 
                     </button>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {grants.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-zinc-400">Connected OAuth 2.1 clients</div>
+                <div className="divide-y divide-zinc-800/80 rounded-lg border border-zinc-800 bg-[#09090b]/60">
+                  {grants.map((g) => (
+                    <div key={g.client_id} className="px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs text-zinc-100 truncate">{g.client_name}</span>
+                          {g.expired && (
+                            <span className="rounded border border-red-500/35 bg-red-500/10 px-1.5 py-0.2 text-[10px] text-red-300">
+                              expired — reconnect
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[10px] text-zinc-500 truncate">
+                          scope: {g.workspace_id || 'all workspaces'}
+                          {g.expires_at ? ` · access exp ${formatTimestamp(g.expires_at)}` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRevokeGrant(g.client_id)}
+                        aria-label={`Revoke OAuth grant for ${g.client_name}`}
+                        className="text-zinc-500 hover:text-red-300 cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 

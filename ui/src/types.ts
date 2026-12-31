@@ -115,6 +115,8 @@ export interface WorkspaceAgent {
   trust_tier: string;
   role_prompt: string;
   capabilities: string[];
+  command?: string;
+  webhook_url?: string;
   created_at?: string;
 }
 
@@ -133,6 +135,18 @@ export interface UserDevice {
   pubkey_b64: string;
   label: string;
   created_at: string;
+  last_used_at?: string;
+}
+
+export interface OAuthGrant {
+  client_id: string;
+  client_name: string;
+  workspace_id: string;
+  scopes: string[];
+  expires_at?: string;
+  refresh_expires_at?: string;
+  created_at: string;
+  expired: boolean;
 }
 
 export interface WorkspaceToken {

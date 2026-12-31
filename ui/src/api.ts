@@ -2,6 +2,7 @@ import type {
   AgentsResponse,
   ArtifactVersion,
   AuthStatus,
+  OAuthGrant,
   OverviewResponse,
   TaskMessage,
   UserDevice,
@@ -201,6 +202,48 @@ export async function retryTask(
   return res.json();
 }
 
+export async function reassignTask(
+  taskId: string,
+  payload: { workspace_id: string; agent_id: string; reason?: string; actor_id?: string }
+): Promise<{ ok: boolean; event_id: string; seq: number; agent_id: string }> {
+  const res = await fetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/reassign`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function cancelTask(
+  taskId: string,
+  payload: { workspace_id: string; reason?: string; actor_id?: string }
+): Promise<{ ok: boolean; event_id: string; seq: number }> {
+  const res = await fetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
+export async function nudgeTask(
+  taskId: string,
+  payload: { workspace_id: string; reason?: string; actor_id?: string }
+): Promise<{ ok: boolean; event_id: string; seq: number }> {
+  const res = await fetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/nudge`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  return res.json();
+}
+
 export async function resolveGate(
   gateId: string,
   payload: { workspace_id: string; decision: 'approve' | 'reject' | 'edit_and_resume' | 'abort'; note?: string }
@@ -231,6 +274,8 @@ export async function saveAgent(payload: {
   trust_tier?: string;
   role_prompt?: string;
   capabilities?: string[];
+  command?: string;
+  webhook_url?: string;
 }): Promise<WorkspaceAgent> {
   const res = await fetch('/api/v1/agents', {
     method: 'POST',
@@ -298,6 +343,21 @@ export async function registerDevice(payload: { device_key: string; label?: stri
 
 export async function deleteDevice(deviceId: string): Promise<void> {
   const res = await fetch(`/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+}
+
+export async function fetchOAuthGrants(): Promise<OAuthGrant[]> {
+  const res = await fetch('/api/v1/oauth/grants', { credentials: 'same-origin' });
+  if (!res.ok) throw new ApiError(res.status, await readErrorMessage(res));
+  const data = (await res.json()) as { grants?: OAuthGrant[] };
+  return data.grants ?? [];
+}
+
+export async function revokeOAuthGrant(clientId: string): Promise<void> {
+  const res = await fetch(`/api/v1/oauth/grants/${encodeURIComponent(clientId)}`, {
     method: 'DELETE',
     credentials: 'same-origin',
   });

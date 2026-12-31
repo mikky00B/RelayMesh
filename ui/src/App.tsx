@@ -107,7 +107,7 @@ export default function App() {
 
   const [title, setTitle] = useState('');
   const [goal, setGoal] = useState('');
-  const [preferredAgent, setPreferredAgent] = useState('codex');
+  const [preferredAgent, setPreferredAgent] = useState('');
   const [maxCost, setMaxCost] = useState('2.50');
   const [submitting, setSubmitting] = useState(false);
 
@@ -755,6 +755,7 @@ export default function App() {
               <TaskDAG
                 workspace={activeWorkspace}
                 tasks={data?.tasks ?? []}
+                agents={data?.workspace_agents ?? []}
                 openGates={data?.open_gates ?? []}
                 onForkDebate={handleForkDebate}
                 onNewTask={openNewTaskModal}
@@ -852,7 +853,7 @@ export default function App() {
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label htmlFor="nt-agent" className="block text-xs font-medium text-zinc-300">
-                  Preferred agent
+                  Assigned seat
                 </label>
                 <select
                   id="nt-agent"
@@ -860,22 +861,29 @@ export default function App() {
                   onChange={(e) => setPreferredAgent(e.target.value)}
                   className="w-full rounded-lg border border-zinc-700 bg-[#09090b] px-3 py-2 text-sm text-zinc-100 focus:border-emerald-500"
                 >
-                  {(data?.workspace_agents?.length ?? 0) > 0 ? (
-                    data!.workspace_agents!.map((a) => (
-                      <option key={a.agent_id} value={a.agent_id}>
-                        {a.display_name} ({a.wake_mode})
-                      </option>
-                    ))
-                  ) : (
-                    <>
-                      <option value="codex">codex (push_cli)</option>
-                      <option value="zcode">zcode (push_cli)</option>
-                      <option value="antigravity">antigravity (push_rpc)</option>
-                      <option value="muse">muse (push_cli)</option>
-                      <option value="mcp-generic">mcp-generic (pull)</option>
-                    </>
-                  )}
+                  <option value="">Unassigned (auto-route)</option>
+                  {(data?.workspace_agents ?? []).map((a) => (
+                    <option key={a.agent_id} value={a.agent_id}>
+                      {a.display_name} ({a.wake_mode === 'pull_mcp_only' ? 'pull-only' : 'push'})
+                    </option>
+                  ))}
                 </select>
+                {(data?.workspace_agents?.length ?? 0) === 0 && (
+                  <p className="text-[11px] text-zinc-500">
+                    No seats configured yet —{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeNewTaskModal();
+                        setTab('agents');
+                      }}
+                      className="text-emerald-400 hover:underline cursor-pointer"
+                    >
+                      add one in Agents &amp; Connect
+                    </button>
+                    .
+                  </p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="nt-budget" className="block text-xs font-medium text-zinc-300">

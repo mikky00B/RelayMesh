@@ -12,20 +12,24 @@ import {
 } from '@xyflow/react';
 import {
   AlertTriangle,
+  Ban,
+  BellRing,
   CheckCircle2,
   GitFork,
   MessageSquare,
   Plus,
   RotateCcw,
   ShieldAlert,
+  UserCheck,
   X,
 } from 'lucide-react';
-import { completeTask, fetchTaskMessages, retryTask } from '../api';
-import type { GateSummary, TaskMessage, TaskSummary } from '../types';
+import { cancelTask, completeTask, fetchTaskMessages, nudgeTask, reassignTask, retryTask } from '../api';
+import type { GateSummary, TaskMessage, TaskSummary, WorkspaceAgent } from '../types';
 
 interface Props {
   workspace: string;
   tasks: TaskSummary[];
+  agents?: WorkspaceAgent[];
   openGates: GateSummary[];
   onForkDebate: (taskId: string) => Promise<void> | void;
   onNewTask: () => void;
@@ -255,6 +259,7 @@ function layoutDAG(tasks: TaskSummary[]): Map<string, { x: number; y: number }> 
 export function TaskDAG({
   workspace,
   tasks,
+  agents = [],
   openGates,
   onForkDebate,
   onNewTask,
@@ -268,6 +273,8 @@ export function TaskDAG({
   const [forkingId, setForkingId] = useState<string | null>(null);
   const [completingId, setCompletingId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string>('');
+  const [reassignTarget, setReassignTarget] = useState<string>('');
   const [actionError, setActionError] = useState<string>('');
 
   const [messages, setMessages] = useState<TaskMessage[]>([]);
@@ -306,6 +313,7 @@ export function TaskDAG({
 
   useEffect(() => {
     setActionError('');
+    setReassignTarget(selectedTask?.assigned_agent || selectedTask?.contract?.preferred_agent || '');
     if (!selectedTaskId || !workspace) {
       setMessages([]);
       setMessagesError('');
@@ -411,6 +419,61 @@ export function TaskDAG({
       setActionError(err instanceof Error ? err.message : 'Failed to retry task');
     } finally {
       setRetryingId(null);
+    }
+  };
+
+  const handleReassign = async (taskId: string) => {
+    if (readOnly || !workspace || !reassignTarget) return;
+    setActionError('');
+    setBusyAction('reassign');
+    try {
+      await reassignTask(taskId, {
+        workspace_id: workspace,
+        agent_id: reassignTarget,
+        reason: `Reassigned to ${reassignTarget} from Mission Control`,
+      });
+      onNotify?.(`Reassigned task to ${reassignTarget}`);
+      await Promise.all([onRefresh?.(), loadMessages(workspace, taskId)]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to reassign task');
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleNudge = async (taskId: string) => {
+    if (readOnly || !workspace) return;
+    setActionError('');
+    setBusyAction('nudge');
+    try {
+      await nudgeTask(taskId, {
+        workspace_id: workspace,
+        reason: 'Manual nudge from Mission Control',
+      });
+      onNotify?.('Nudged seat and requeued task');
+      await Promise.all([onRefresh?.(), loadMessages(workspace, taskId)]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to nudge task');
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleCancel = async (taskId: string) => {
+    if (readOnly || !workspace) return;
+    setActionError('');
+    setBusyAction('cancel');
+    try {
+      await cancelTask(taskId, {
+        workspace_id: workspace,
+        reason: 'Cancelled from Mission Control',
+      });
+      onNotify?.('Task cancelled');
+      await Promise.all([onRefresh?.(), loadMessages(workspace, taskId)]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to cancel task');
+    } finally {
+      setBusyAction('');
     }
   };
 
@@ -716,15 +779,63 @@ export function TaskDAG({
                 </button>
               )}
             {!readOnly && selectedTask.state !== 'completed' && selectedTask.state !== 'cancelled' && (
-              <button
-                type="button"
-                disabled={completingId === selectedTask.task_id || retryingId === selectedTask.task_id}
-                onClick={() => void handleComplete(selectedTask.task_id)}
-                className="rm-btn w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                {completingId === selectedTask.task_id ? 'Completing Task…' : 'Complete Task'}
-              </button>
+              <>
+                {agents.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Reassign task seat"
+                      value={reassignTarget}
+                      onChange={(e) => setReassignTarget(e.target.value)}
+                      className="flex-1 min-w-0 rounded-lg border border-zinc-700 bg-[#09090b] px-2.5 py-1.5 text-[11px] text-zinc-100 focus:border-emerald-500"
+                    >
+                      <option value="">Select seat…</option>
+                      {agents.map((a) => (
+                        <option key={a.agent_id} value={a.agent_id}>
+                          {a.display_name} ({a.wake_mode === 'pull_mcp_only' ? 'pull' : 'push'})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!reassignTarget || busyAction !== ''}
+                      onClick={() => void handleReassign(selectedTask.task_id)}
+                      className="rm-btn inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#18181b] px-2.5 py-1.5 text-[11px] font-medium text-zinc-100 hover:bg-[#222226] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shrink-0"
+                    >
+                      <UserCheck className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                      {busyAction === 'reassign' ? 'Saving…' : 'Reassign'}
+                    </button>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={busyAction !== ''}
+                    onClick={() => void handleNudge(selectedTask.task_id)}
+                    className="rm-btn inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-[#18181b] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-[#222226] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <BellRing className="h-3 w-3 text-amber-300" aria-hidden="true" />
+                    {busyAction === 'nudge' ? 'Nudging…' : 'Nudge Seat'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction !== ''}
+                    onClick={() => void handleCancel(selectedTask.task_id)}
+                    className="rm-btn inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-medium text-red-200 hover:bg-red-500/20 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Ban className="h-3 w-3" aria-hidden="true" />
+                    {busyAction === 'cancel' ? 'Cancelling…' : 'Cancel'}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  disabled={completingId === selectedTask.task_id || retryingId === selectedTask.task_id || busyAction !== ''}
+                  onClick={() => void handleComplete(selectedTask.task_id)}
+                  className="rm-btn w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {completingId === selectedTask.task_id ? 'Completing Task…' : 'Complete Task'}
+                </button>
+              </>
             )}
             <button
               type="button"
